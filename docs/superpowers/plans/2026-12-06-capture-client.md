@@ -2283,6 +2283,10 @@ import hashlib
 import hmac
 import json
 
+import pytest
+import requests
+
+from client.errors import UploadError
 from client.models import Record
 from client.upload import HmacSigner, HttpUploader
 
@@ -2330,6 +2334,19 @@ def test_upload_posts_batch_with_signature():
     body = json.loads(data)
     assert body["batch_id"] == "b1"
     assert body["reports"][0]["attacker"] == "a"
+
+
+class BoomSession:
+    def post(self, url, data=None, headers=None, timeout=None):
+        raise requests.RequestException("down")
+
+
+def test_upload_error_wrapped_as_upload_error():
+    uploader = HttpUploader(
+        "https://x", "key", HmacSigner("secret"), session=BoomSession()
+    )
+    with pytest.raises(UploadError):
+        uploader.upload("b1", [_record()])
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -2349,6 +2366,7 @@ from typing import Any
 
 import requests
 
+from client.errors import UploadError
 from client.models import Record
 
 
@@ -2380,14 +2398,19 @@ class HttpUploader:
             "X-Upload-Key": self._key,
             "X-Signature": self._signer.sign(body),
         }
-        resp = self._session.post(self._url, data=body, headers=headers, timeout=60)
-        resp.raise_for_status()
+        try:
+            resp = self._session.post(
+                self._url, data=body, headers=headers, timeout=60
+            )
+            resp.raise_for_status()
+        except requests.RequestException as exc:
+            raise UploadError(f"上传失败: {exc}") from exc
 ```
 
 - [ ] **Step 4: 运行确认通过**
 
-Run: `pytest tests/test_upload.py -v`
-Expected: PASS（2 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_upload.py -v`
+Expected: PASS（3 passed）
 
 - [ ] **Step 5: 提交**
 
