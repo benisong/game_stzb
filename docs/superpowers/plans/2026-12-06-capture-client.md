@@ -927,7 +927,7 @@ def _template(tmp_path: Path) -> BoardTemplate:
 def test_parse_collects_fields_and_icons(tmp_path):
     template = _template(tmp_path)
     frame = Frame(image=np.zeros((720, 1280, 3), dtype=np.uint8), width=1280, height=720)
-    parser = AttackParser(_template2 := load_template(tmp_path / "attack.json"), RecordingOcr(), FixedIcon())
+    parser = AttackParser(template, RecordingOcr(), FixedIcon())
     raw = parser.parse(frame, template)
     assert raw.board == "attack"
     assert raw.fields["attacker"].text == "t1"
