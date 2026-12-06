@@ -180,6 +180,10 @@ class TemplateError(CollectorError):
 
 class UploadError(CollectorError):
     """上传失败。"""
+
+
+class DictionaryError(CollectorError):
+    """词典同步或解析失败。"""
 ```
 
 - [ ] **Step 6: 写 `client/models.py`**
@@ -1485,7 +1489,11 @@ git commit -m "feat: OpenCV 图标模板匹配"
 - [ ] **Step 1: 写失败测试 `tests/test_dictionary.py`**
 
 ```python
+import pytest
+import requests
+
 from client.dictionary import HttpDictionary, fuzzy_correct
+from client.errors import DictionaryError
 from client.models import Knowledge, KnowledgeEntry
 
 
@@ -1515,10 +1523,10 @@ class FakeResponse:
 class FakeSession:
     def __init__(self, payload):
         self.payload = payload
-        self.urls = []
+        self.calls = []
 
     def get(self, url, params=None, timeout=None):
-        self.urls.append(url)
+        self.calls.append((url, params))
         return FakeResponse(self.payload)
 
 
@@ -1534,6 +1542,84 @@ def test_http_dictionary_sync_parses_knowledge():
     assert knowledge.version == 3
     assert knowledge.generals[0].name == "张三"
     assert repo.correct("张二") == "张三"
+
+
+def test_extra_server_fields_are_ignored():
+    payload = {
+        "version": 1,
+        "generals": [{"name": "张三", "id": 9, "created_at": "x"}],
+        "skills": [],
+    }
+    repo = HttpDictionary("https://x", session=FakeSession(payload))
+    repo.sync(None)
+    assert repo.correct_general("张三") == "张三"
+
+
+def test_alias_maps_back_to_canonical_name():
+    payload = {
+        "version": 1,
+        "generals": [{"name": "张三", "alias": "三哥", "troop_type": "骑"}],
+        "skills": [],
+    }
+    repo = HttpDictionary("https://x", session=FakeSession(payload))
+    repo.sync(None)
+    assert repo.correct_general("三哥") == "张三"
+    assert repo.correct("三哥") == "张三"
+
+
+def test_version_param_forwarded_even_when_zero():
+    session = FakeSession({"version": 0, "generals": [], "skills": []})
+    repo = HttpDictionary("https://x", session=session)
+    repo.sync(0)
+    assert session.calls[0][1] == {"version": 0}
+
+
+def test_skill_correction_uses_skill_names():
+    payload = {
+        "version": 1,
+        "generals": [],
+        "skills": [{"name": "战法1", "alias": ""}],
+    }
+    repo = HttpDictionary("https://x", session=FakeSession(payload))
+    repo.sync(None)
+    assert repo.correct_skill("战法1") == "战法1"
+
+
+class BoomSession:
+    def get(self, url, params=None, timeout=None):
+        raise requests.RequestException("down")
+
+
+class BadJsonResponse:
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        raise ValueError("bad json")
+
+
+class BadJsonSession:
+    def get(self, url, params=None, timeout=None):
+        return BadJsonResponse()
+
+
+def test_http_error_wrapped_as_dictionary_error():
+    repo = HttpDictionary("https://x", session=BoomSession())
+    with pytest.raises(DictionaryError):
+        repo.sync(None)
+
+
+def test_bad_json_wrapped_as_dictionary_error():
+    repo = HttpDictionary("https://x", session=BadJsonSession())
+    with pytest.raises(DictionaryError):
+        repo.sync(None)
+
+
+def test_entry_without_name_raises_dictionary_error():
+    payload = {"version": 1, "generals": [{"alias": "x"}], "skills": []}
+    repo = HttpDictionary("https://x", session=FakeSession(payload))
+    with pytest.raises(DictionaryError):
+        repo.sync(None)
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -1551,6 +1637,7 @@ from typing import Any
 
 import requests
 
+from client.errors import DictionaryError
 from client.models import Knowledge, KnowledgeEntry
 
 
@@ -1559,46 +1646,107 @@ def fuzzy_correct(text: str, candidates: list[str], threshold: float = 0.5) -> s
         return text
     if text in candidates:
         return text
-    best = max(candidates, key=lambda c: SequenceMatcher(None, text, c).ratio())
-    score = SequenceMatcher(None, text, best).ratio()
-    return best if score >= threshold else text
+    best = ""
+    best_score = 0.0
+    for candidate in candidates:
+        score = SequenceMatcher(None, text, candidate).ratio()
+        if score > best_score:
+            best = candidate
+            best_score = score
+    return best if best_score >= threshold else text
+
+
+def _parse_entry(raw: Any) -> KnowledgeEntry:
+    if not isinstance(raw, dict) or not raw.get("name"):
+        raise DictionaryError("词条缺少 name")
+    return KnowledgeEntry(
+        name=str(raw["name"]),
+        alias=str(raw.get("alias") or ""),
+        troop_type=str(raw.get("troop_type") or ""),
+        icon_hash=str(raw.get("icon_hash") or ""),
+    )
+
+
+def _canonical_maps(
+    entries: list[KnowledgeEntry],
+) -> tuple[list[str], dict[str, str]]:
+    canonicals: list[str] = []
+    aliases: dict[str, str] = {}
+    for entry in entries:
+        if entry.name not in canonicals:
+            canonicals.append(entry.name)
+        aliases[entry.name] = entry.name
+        alias = entry.alias.strip()
+        if alias and alias not in canonicals:
+            aliases.setdefault(alias, entry.name)
+    return canonicals, aliases
 
 
 class HttpDictionary:
     def __init__(self, url: str, session: Any | None = None) -> None:
         self._url = url
         self._session = session or requests.Session()
-        self._generals: list[str] = []
-        self._skills: list[str] = []
+        self._general_names: list[str] = []
+        self._general_alias: dict[str, str] = {}
+        self._skill_names: list[str] = []
+        self._skill_alias: dict[str, str] = {}
+        self._all_names: list[str] = []
+        self._all_alias: dict[str, str] = {}
         self._version = 0
 
     def sync(self, version: int | None) -> Knowledge:
-        params = {"version": version} if version else {}
-        resp = self._session.get(self._url, params=params, timeout=30)
-        resp.raise_for_status()
-        data = resp.json()
-        knowledge = Knowledge(
-            version=int(data.get("version", 0)),
-            generals=[KnowledgeEntry(**g) for g in data.get("generals", [])],
-            skills=[KnowledgeEntry(**s) for s in data.get("skills", [])],
-        )
-        self._generals = [g.name for g in knowledge.generals] + [
-            g.alias for g in knowledge.generals if g.alias
+        params = {"version": version} if version is not None else {}
+        try:
+            resp = self._session.get(self._url, params=params, timeout=30)
+            resp.raise_for_status()
+            data = resp.json()
+        except (requests.RequestException, ValueError) as exc:
+            raise DictionaryError(f"词典同步失败: {exc}") from exc
+        if not isinstance(data, dict):
+            raise DictionaryError("词典响应必须是对象")
+        try:
+            knowledge = Knowledge(
+                version=int(data.get("version") or 0),
+                generals=[_parse_entry(g) for g in (data.get("generals") or [])],
+                skills=[_parse_entry(s) for s in (data.get("skills") or [])],
+            )
+        except DictionaryError:
+            raise
+        except (TypeError, ValueError) as exc:
+            raise DictionaryError(f"词典解析失败: {exc}") from exc
+        self._general_names, self._general_alias = _canonical_maps(knowledge.generals)
+        self._skill_names, self._skill_alias = _canonical_maps(knowledge.skills)
+        self._all_names = self._general_names + [
+            n for n in self._skill_names if n not in self._general_names
         ]
-        self._skills = [s.name for s in knowledge.skills] + [
-            s.alias for s in knowledge.skills if s.alias
-        ]
+        self._all_alias = {**self._skill_alias, **self._general_alias}
         self._version = knowledge.version
         return knowledge
 
+    @staticmethod
+    def _resolve(
+        text: str, canonicals: list[str], aliases: dict[str, str]
+    ) -> str:
+        if not text:
+            return text
+        if text in aliases:
+            return aliases[text]
+        return fuzzy_correct(text, canonicals)
+
+    def correct_general(self, text: str) -> str:
+        return self._resolve(text, self._general_names, self._general_alias)
+
+    def correct_skill(self, text: str) -> str:
+        return self._resolve(text, self._skill_names, self._skill_alias)
+
     def correct(self, text: str) -> str:
-        return fuzzy_correct(text, self._generals + self._skills)
+        return self._resolve(text, self._all_names, self._all_alias)
 ```
 
 - [ ] **Step 4: 运行确认通过**
 
-Run: `pytest tests/test_dictionary.py -v`
-Expected: PASS（4 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_dictionary.py -v`
+Expected: PASS（11 passed）
 
 - [ ] **Step 5: 提交**
 
@@ -2633,3 +2781,4 @@ git commit -m "docs: 客户端使用说明与示例配置"
 - `TapNavigator` 的进入点击坐标（`entries`）在 `cli.build_collector` 目前传空字典，联调时补真实坐标。
 - `NullEndDetector` 目前恒返回 False，到底检测将在集成阶段用图标匹配实现。
 - 兵种图标候选模板（`BaseParser(icon_candidates=...)`）需在集成阶段从知识库/图标资源目录加载后注入；当前默认空，故生产环境图标标签为空，属已知待接线项。
+- `Collector` 只能对武将名用 `correct_general`、对战法用 `correct_skill`；玩家名/同盟/坐标等自由文本**不得**做模糊纠正，避免把不同短名误纠。短名（≤2 字）模糊匹配本质上存在歧义，属已知限制，靠人工校对兜底。
