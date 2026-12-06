@@ -27,7 +27,7 @@ class Navigator(Protocol):
 
 
 class TemplateParser(Protocol):
-    def parse(self, frame: Frame, template: "Template") -> RawRecord: ...
+    def parse(self, frame: Frame, template: "BoardTemplate") -> RawRecord: ...
 
 
 class OcrEngine(Protocol):
@@ -61,7 +61,7 @@ class Signer(Protocol):
 
 
 class Uploader(Protocol):
-    def upload(self, batch_id: str, records: list[Record], signer: Signer) -> None: ...
+    def upload(self, batch_id: str, records: list[Record]) -> None: ...
 
 
 class ReviewQueue(Protocol):
@@ -72,24 +72,3 @@ class ReviewQueue(Protocol):
 
 
 Reviewer = Callable[[list[Record]], list[Record]]
-
-
-class Template(Protocol):
-    board: str
-    fields: dict[str, tuple[float, float, float, float]]
-    icon_regions: dict[str, tuple[float, float, float, float]]
-    end_marker: "EndMarker"
-    scroll: "ScrollSpec"
-
-
-class EndMarker(Protocol):
-    region: tuple[float, float, float, float]
-    template: str
-    threshold: float
-
-
-class ScrollSpec(Protocol):
-    x: float
-    y1: float
-    y2: float
-    duration_ms: int

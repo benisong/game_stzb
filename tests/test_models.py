@@ -31,3 +31,11 @@ def test_record_defaults():
 def test_text_and_match_result():
     assert TextResult(text="x", confidence=0.9).text == "x"
     assert MatchResult(label="骑", confidence=0.8).label == "骑"
+
+
+def test_frame_equality_does_not_crash_on_arrays():
+    img = np.zeros((10, 10, 3), dtype=np.uint8)
+    a = Frame(image=img, width=10, height=10)
+    b = Frame(image=img.copy(), width=10, height=10)
+    assert (a == b) is False
+    assert (a == a) is True

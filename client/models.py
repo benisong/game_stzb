@@ -6,7 +6,7 @@ from typing import Any
 import numpy as np
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Frame:
     image: np.ndarray
     width: int
@@ -25,7 +25,7 @@ class MatchResult:
     confidence: float
 
 
-@dataclass
+@dataclass(eq=False)
 class RawRecord:
     board: str
     fields: dict[str, TextResult]

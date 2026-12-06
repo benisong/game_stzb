@@ -89,7 +89,7 @@ class FakeUploader:
     def __init__(self) -> None:
         self.sent: list[str] = []
 
-    def upload(self, batch_id: str, records: list[Record], signer) -> None:
+    def upload(self, batch_id: str, records: list[Record]) -> None:
         self.sent.append(batch_id)
 
 
