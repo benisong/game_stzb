@@ -1790,6 +1790,11 @@ def test_empty_fields_lower_score():
 
 def test_complete_record_is_one():
     assert FieldConfidenceScorer().score(_record()) == 1.0
+
+
+def test_partial_list_lowers_score():
+    partial = _record(generals=["甲", "", ""])
+    assert FieldConfidenceScorer().score(partial) < 1.0
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -1817,7 +1822,7 @@ class FieldConfidenceScorer:
         for key in self._KEYS:
             value = getattr(record, key)
             if isinstance(value, list):
-                if any(v for v in value):
+                if value and all(v for v in value):
                     filled += 1
             elif value:
                 filled += 1
@@ -1826,8 +1831,8 @@ class FieldConfidenceScorer:
 
 - [ ] **Step 4: 运行确认通过**
 
-Run: `pytest tests/test_confidence.py -v`
-Expected: PASS（2 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_confidence.py -v`
+Expected: PASS（3 passed）
 
 - [ ] **Step 5: 提交**
 
