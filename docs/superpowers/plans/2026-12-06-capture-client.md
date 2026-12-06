@@ -1554,7 +1554,7 @@ import requests
 from client.models import Knowledge, KnowledgeEntry
 
 
-def fuzzy_correct(text: str, candidates: list[str], threshold: float = 0.6) -> str:
+def fuzzy_correct(text: str, candidates: list[str], threshold: float = 0.5) -> str:
     if not text or not candidates:
         return text
     if text in candidates:
