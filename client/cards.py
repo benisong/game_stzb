@@ -9,6 +9,16 @@ def detect_cards(
     min_area_ratio: float = 0.04,
     min_width_ratio: float = 0.6,
 ) -> list[tuple[int, int, int, int]]:
+    """Detect large card regions in a BGR frame.
+
+    Args:
+        image: 3-channel BGR ``np.ndarray``.
+        min_area_ratio: Minimum bounding-box area as a fraction of the frame.
+        min_width_ratio: Minimum bounding-box width as a fraction of the frame.
+
+    Returns:
+        ``(x, y, w, h)`` boxes sorted top-to-bottom, then left-to-right.
+    """
     h, w = image.shape[:2]
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
@@ -25,5 +35,5 @@ def detect_cards(
         if (cw * ch) < (w * h) * min_area_ratio:
             continue
         boxes.append((x, y, cw, ch))
-    boxes.sort(key=lambda b: b[1])
+    boxes.sort(key=lambda b: (b[1], b[0]))
     return boxes
