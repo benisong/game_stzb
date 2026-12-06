@@ -874,6 +874,9 @@ from pathlib import Path
 
 import numpy as np
 
+import pytest
+
+from client.errors import TemplateError
 from client.models import Frame, TextResult, MatchResult
 from client.templates import BoardTemplate, load_template
 from client.parsers.attack import AttackParser
@@ -890,7 +893,11 @@ class RecordingOcr:
 
 
 class FixedIcon:
+    def __init__(self) -> None:
+        self.last_candidates = None
+
     def match(self, image, candidates):
+        self.last_candidates = candidates
         return MatchResult(label="骑", confidence=0.95)
 
 
@@ -942,6 +949,48 @@ def test_parser_crops_field_regions(tmp_path):
     parser = AttackParser(template, ocr, FixedIcon())
     parser.parse(frame, template)
     assert ocr.calls == 12
+
+
+def test_icons_none_yields_empty_labels(tmp_path):
+    template = _template(tmp_path)
+    frame = Frame(image=np.zeros((100, 100, 3), dtype=np.uint8), width=100, height=100)
+    parser = AttackParser(template, RecordingOcr(), None)
+    raw = parser.parse(frame, template)
+    assert raw.icons["troop_1"].label == ""
+
+
+def test_icon_candidates_forwarded(tmp_path):
+    template = _template(tmp_path)
+    frame = Frame(image=np.zeros((100, 100, 3), dtype=np.uint8), width=100, height=100)
+    icon = FixedIcon()
+    candidates = [("骑", np.zeros((5, 5, 3), dtype=np.uint8))]
+    parser = AttackParser(template, RecordingOcr(), icon, icon_candidates=candidates)
+    parser.parse(frame, template)
+    assert icon.last_candidates is candidates
+
+
+def test_load_template_missing_key_raises_template_error(tmp_path):
+    p = tmp_path / "bad.json"
+    p.write_text('{"board": "attack"}', encoding="utf-8")
+    with pytest.raises(TemplateError):
+        load_template(p)
+
+
+def test_load_template_bad_json_raises_template_error(tmp_path):
+    p = tmp_path / "bad.json"
+    p.write_text("{not json", encoding="utf-8")
+    with pytest.raises(TemplateError):
+        load_template(p)
+
+
+def test_load_template_invalid_region_raises(tmp_path):
+    _template(tmp_path)
+    data = json.loads((tmp_path / "attack.json").read_text("utf-8"))
+    data["fields"]["attacker"] = [1.5, 0.1, 0.2, 0.05]
+    p = tmp_path / "bad.json"
+    p.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(TemplateError):
+        load_template(p)
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -990,12 +1039,17 @@ class BoardTemplate:
 def _region(value: list[float]) -> Region:
     if len(value) != 4:
         raise TemplateError("区域必须为 [x,y,w,h]")
-    return (float(value[0]), float(value[1]), float(value[2]), float(value[3]))
+    x, y, w, h = (float(v) for v in value)
+    if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0 and 0.0 < w <= 1.0 and 0.0 < h <= 1.0):
+        raise TemplateError("区域必须落在 [0,1] 且宽高为正")
+    return (x, y, w, h)
 
 
 def load_template(path: Path) -> BoardTemplate:
-    data = json.loads(path.read_text(encoding="utf-8"))
     try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise TemplateError("模板根必须是对象")
         end = data["end_marker"]
         scroll = data["scroll"]
         return BoardTemplate(
@@ -1014,8 +1068,10 @@ def load_template(path: Path) -> BoardTemplate:
                 duration_ms=int(scroll["duration_ms"]),
             ),
         )
-    except KeyError as exc:
-        raise TemplateError(f"模板缺少字段: {exc}") from exc
+    except TemplateError:
+        raise
+    except (KeyError, TypeError, ValueError, AttributeError, OSError) as exc:
+        raise TemplateError(f"模板格式错误: {exc}") from exc
 ```
 
 - [ ] **Step 4: 写 `client/parsers/__init__.py`（空文件）**
@@ -1039,18 +1095,23 @@ class BaseParser:
     board = "base"
 
     def __init__(
-        self, template: BoardTemplate, ocr: OcrEngine, icons: IconMatcher | None
+        self,
+        template: BoardTemplate,
+        ocr: OcrEngine,
+        icons: IconMatcher | None,
+        icon_candidates: list[tuple[str, np.ndarray]] | None = None,
     ) -> None:
         self.template = template
         self.ocr = ocr
         self.icons = icons
+        self.icon_candidates = icon_candidates or []
 
     @staticmethod
     def crop(image: np.ndarray, region: Region) -> np.ndarray:
         h, w = image.shape[:2]
         x, y, rw, rh = region
-        x0 = int(x * w)
-        y0 = int(y * h)
+        x0 = max(0, int(x * w))
+        y0 = max(0, int(y * h))
         x1 = min(w, x0 + max(1, int(rw * w)))
         y1 = min(h, y0 + max(1, int(rh * h)))
         return image[y0:y1, x0:x1]
@@ -1064,7 +1125,9 @@ class BaseParser:
             if self.icons is None:
                 icons[name] = MatchResult(label="", confidence=0.0)
             else:
-                icons[name] = self.icons.match(self.crop(frame.image, region), [])
+                icons[name] = self.icons.match(
+                    self.crop(frame.image, region), self.icon_candidates
+                )
         return RawRecord(
             board=template.board,
             fields=fields,
@@ -1120,8 +1183,8 @@ class AttackParser(BaseParser):
 
 - [ ] **Step 8: 运行确认通过**
 
-Run: `pytest tests/test_parser.py -v`
-Expected: PASS（2 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_parser.py -v`
+Expected: PASS（7 passed）
 
 - [ ] **Step 9: 提交**
 
@@ -2468,3 +2531,4 @@ git commit -m "docs: 客户端使用说明与示例配置"
 - `config/boards/attack.json` 的区域坐标是初值，需按真实截图校准。
 - `TapNavigator` 的进入点击坐标（`entries`）在 `cli.build_collector` 目前传空字典，联调时补真实坐标。
 - `NullEndDetector` 目前恒返回 False，到底检测将在集成阶段用图标匹配实现。
+- 兵种图标候选模板（`BaseParser(icon_candidates=...)`）需在集成阶段从知识库/图标资源目录加载后注入；当前默认空，故生产环境图标标签为空，属已知待接线项。
