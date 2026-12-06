@@ -41,6 +41,15 @@ class _Entry:
     dropped: bool = False
 
 
+def _record_key(record: Record) -> tuple:
+    return (
+        record.board, record.attacker, record.defender, record.alliance,
+        record.coord, tuple(record.generals), tuple(record.troop_types),
+        tuple(record.skills), record.occurred_at, record.result,
+        record.casualties,
+    )
+
+
 class MemoryReviewQueue:
     def __init__(self) -> None:
         self._entries: list[_Entry] = []
@@ -59,16 +68,18 @@ class MemoryReviewQueue:
         ]
 
     def replace(self, index: int, record: Record) -> None:
-        self._entries[index].current = record
+        if 0 <= index < len(self._entries):
+            self._entries[index].current = record
 
     def remove(self, index: int) -> None:
-        self._entries[index].dropped = True
+        if 0 <= index < len(self._entries):
+            self._entries[index].dropped = True
 
     def merge(self, records: list[Record]) -> list[Record]:
-        by_original = {id(e.original): e for e in self._entries}
+        by_original = {_record_key(e.original): e for e in self._entries}
         merged: list[Record] = []
         for record in records:
-            entry = by_original.get(id(record))
+            entry = by_original.get(_record_key(record))
             if entry is None:
                 merged.append(record)
             elif not entry.dropped:
@@ -102,7 +113,7 @@ def create_app(queue: MemoryReviewQueue) -> Flask:
         for field in _LIST_FIELDS:
             raw = request.form.get(field)
             if raw is not None:
-                changes[field] = [v for v in raw.split(",") if v]
+                changes[field] = [v.strip() for v in raw.split(",") if v.strip()]
         queue.replace(index, replace(base, **changes))
         return redirect("/")
 

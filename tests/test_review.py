@@ -1,3 +1,5 @@
+import copy
+
 from client.models import Record
 from client.review import MemoryReviewQueue, create_app
 
@@ -31,6 +33,22 @@ def test_merge_applies_edits_and_drops():
     merged = q.merge([first, second])
     assert len(merged) == 1
     assert merged[0].defender == "赵六"
+
+
+def test_merge_works_with_copied_records():
+    q = MemoryReviewQueue()
+    first = _record("李四")
+    q.enqueue(first)
+    q.replace(0, _record("赵六"))
+    merged = q.merge([copy.deepcopy(first)])
+    assert merged[0].defender == "赵六"
+
+
+def test_out_of_range_drop_is_noop():
+    q = MemoryReviewQueue()
+    q.enqueue(_record())
+    q.remove(99)
+    assert len(q.pending()) == 1
 
 
 def test_review_page_lists_pending_and_edits():
