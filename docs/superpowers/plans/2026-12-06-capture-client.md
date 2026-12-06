@@ -1356,6 +1356,48 @@ def test_no_candidates_returns_empty():
     res = matcher.match(_patch(10), [])
     assert res.label == ""
     assert res.confidence == 0.0
+
+
+def test_picks_structurally_closest_independent_of_order():
+    target = _patch(200)
+    other = np.zeros((40, 40, 3), dtype=np.uint8)
+    other[2:8, 2:8] = 200
+    matcher = OpenCvIconMatcher()
+    res = matcher.match(target, [("弓", other), ("骑", target.copy())])
+    assert res.label == "骑"
+
+
+def test_grayscale_candidate_is_accepted():
+    target = _patch(200)
+    gray = np.zeros((40, 40), dtype=np.uint8)
+    gray[10:30, 10:30] = 200
+    matcher = OpenCvIconMatcher()
+    res = matcher.match(target, [("骑", gray)])
+    assert res.label == "骑"
+
+
+def test_oversized_template_is_resized():
+    target = _patch(200)
+    big = np.zeros((200, 200, 3), dtype=np.uint8)
+    big[50:150, 50:150] = 200
+    matcher = OpenCvIconMatcher()
+    res = matcher.match(target, [("骑", big)])
+    assert res.label == "骑"
+
+
+def test_below_min_confidence_returns_empty():
+    target = _patch(200)
+    matcher = OpenCvIconMatcher(min_confidence=1.01)
+    res = matcher.match(target, [("骑", target.copy())])
+    assert res.label == ""
+    assert res.confidence == 0.0
+
+
+def test_empty_image_returns_empty():
+    matcher = OpenCvIconMatcher()
+    res = matcher.match(np.zeros((0, 0, 3), dtype=np.uint8), [("骑", _patch(200))])
+    assert res.label == ""
+    assert res.confidence == 0.0
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -1375,31 +1417,55 @@ from client.models import MatchResult
 
 
 class OpenCvIconMatcher:
-    def __init__(self, method: int = cv2.TM_CCOEFF_NORMED) -> None:
+    def __init__(
+        self, method: int = cv2.TM_CCOEFF_NORMED, min_confidence: float = 0.5
+    ) -> None:
         self._method = method
+        self._min_confidence = min_confidence
+
+    @staticmethod
+    def _gray(image: np.ndarray) -> np.ndarray:
+        if image.ndim == 2:
+            return image
+        if image.shape[2] == 4:
+            return cv2.cvtColor(image, cv2.COLOR_BGRA2GRAY)
+        return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
     def match(
         self, image: np.ndarray, candidates: list[tuple[str, np.ndarray]]
     ) -> MatchResult:
+        if image is None or image.size == 0:
+            return MatchResult(label="", confidence=0.0)
+        target = self._gray(image)
+        ih, iw = target.shape[:2]
         best_label = ""
         best_score = 0.0
         for label, templ in candidates:
             if templ is None or templ.size == 0:
                 continue
-            if templ.shape[0] > image.shape[0] or templ.shape[1] > image.shape[1]:
-                templ = cv2.resize(templ, (image.shape[1], image.shape[0]))
-            result = cv2.matchTemplate(image, templ, self._method)
+            tpl = self._gray(templ)
+            th, tw = tpl.shape[:2]
+            if th > ih or tw > iw:
+                scale = min(ih / th, iw / tw)
+                tpl = cv2.resize(
+                    tpl, (max(1, int(tw * scale)), max(1, int(th * scale)))
+                )
+            result = cv2.matchTemplate(target, tpl, self._method)
             score = float(result.max())
+            if score != score:
+                continue
             if score > best_score:
                 best_label = label
                 best_score = score
-        return MatchResult(label=best_label, confidence=max(0.0, best_score))
+        if best_score < self._min_confidence:
+            return MatchResult(label="", confidence=0.0)
+        return MatchResult(label=best_label, confidence=best_score)
 ```
 
 - [ ] **Step 4: 运行确认通过**
 
-Run: `pytest tests/test_icons.py -v`
-Expected: PASS（2 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_icons.py -v`
+Expected: PASS（7 passed）
 
 - [ ] **Step 5: 提交**
 
