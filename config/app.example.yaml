@@ -3,8 +3,8 @@ knowledge_url: "https://example.com/api/knowledge"
 upload_url: "https://example.com/api/batch"
 upload_key: "CHANGE_ME"
 hmac_secret: "CHANGE_ME"
-boards_dir: "config/boards"
-store_path: "data/local.db"
+boards_dir: "boards"
+store_path: "../data/local.db"
 review_port: 8765
 confidence_threshold: 0.75
 review_timeout_seconds: 1800

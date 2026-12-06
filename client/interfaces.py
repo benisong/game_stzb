@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Callable, Protocol
+from typing import TYPE_CHECKING, Callable, Protocol
 
 import numpy as np
 
@@ -12,6 +12,9 @@ from client.models import (
     Record,
     TextResult,
 )
+
+if TYPE_CHECKING:
+    from client.templates import BoardTemplate
 
 
 class CaptureSource(Protocol):
