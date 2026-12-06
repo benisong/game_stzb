@@ -138,7 +138,7 @@ requires-python = ">=3.11"
 dependencies = [
     "opencv-python>=4.9",
     "numpy>=1.26",
-    "paddleocr>=2.7",
+    "paddleocr>=2.7,<3",
     "flask>=3.0",
     "requests>=2.31",
     "pyyaml>=6.0",
@@ -1231,6 +1231,29 @@ def test_joins_lines_and_averages_confidence():
     res = engine.recognize(np.zeros((10, 10, 3), dtype=np.uint8))
     assert res.text == "张三李四"
     assert abs(res.confidence - 0.7) < 1e-6
+
+
+def test_none_result_returns_zero_confidence():
+    engine = PaddleOcrEngine(backend=FakePaddle(None))
+    res = engine.recognize(np.zeros((10, 10, 3), dtype=np.uint8))
+    assert res.text == ""
+    assert res.confidence == 0.0
+
+
+def test_malformed_entries_are_skipped():
+    backend = FakePaddle([None, [None], [[None, "bad"], [None, ("ok", 0.5)]]])
+    engine = PaddleOcrEngine(backend=backend)
+    res = engine.recognize(np.zeros((10, 10, 3), dtype=np.uint8))
+    assert res.text == "ok"
+    assert res.confidence == 0.5
+
+
+def test_image_reaches_backend():
+    image = np.zeros((10, 10, 3), dtype=np.uint8)
+    backend = FakePaddle([])
+    engine = PaddleOcrEngine(backend=backend)
+    engine.recognize(image)
+    assert backend.seen is image
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -1259,13 +1282,25 @@ class PaddleOcrEngine:
         self._backend = backend
 
     def recognize(self, image: np.ndarray) -> TextResult:
+        """识别单个字段区域。
+
+        约定：字段区域通常单行；若出现多行，直接拼接（不加分隔符）。
+        后端返回结构异常的行/项会被跳过，不影响其余识别结果。
+        """
         result = self._backend.ocr(image, cls=True) or []
         texts: list[str] = []
         confidences: list[float] = []
         for line in result:
+            if not line:
+                continue
             for item in line:
-                text, conf = item[1]
-                texts.append(text)
+                if not item or len(item) < 2:
+                    continue
+                value = item[1]
+                if not isinstance(value, (list, tuple)) or len(value) < 2:
+                    continue
+                text, conf = value
+                texts.append(str(text))
                 confidences.append(float(conf))
         if not texts:
             return TextResult(text="", confidence=0.0)
@@ -1277,8 +1312,8 @@ class PaddleOcrEngine:
 
 - [ ] **Step 4: 运行确认通过**
 
-Run: `pytest tests/test_ocr.py -v`
-Expected: PASS（2 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_ocr.py -v`
+Expected: PASS（5 passed）
 
 - [ ] **Step 5: 提交**
 
