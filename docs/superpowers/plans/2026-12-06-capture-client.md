@@ -1887,6 +1887,16 @@ def test_mark_uploaded_removes_from_pending(tmp_path: Path):
     assert batch_id in store.pending_batches()
     store.mark_uploaded(batch_id)
     assert batch_id not in store.pending_batches()
+
+
+def test_pending_batches_persist_across_reopen(tmp_path: Path):
+    db = tmp_path / "local.db"
+    store = SqliteLocalStore(db)
+    batch_id = store.save_batch([_record()])
+    store.close()
+    reopened = SqliteLocalStore(db)
+    assert batch_id in reopened.pending_batches()
+    reopened.close()
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -1903,25 +1913,19 @@ import hashlib
 import json
 import sqlite3
 import uuid
-from dataclasses import asdict
+from dataclasses import fields
 from pathlib import Path
 
 from client.models import Record
 
+_META_FIELDS = ("confidence", "low_confidence", "signature")
+
 
 def record_signature(record: Record) -> str:
     payload = {
-        "board": record.board,
-        "attacker": record.attacker,
-        "defender": record.defender,
-        "alliance": record.alliance,
-        "coord": record.coord,
-        "generals": record.generals,
-        "troop_types": record.troop_types,
-        "skills": record.skills,
-        "occurred_at": record.occurred_at,
-        "result": record.result,
-        "casualties": record.casualties,
+        field.name: getattr(record, field.name)
+        for field in fields(Record)
+        if field.name not in _META_FIELDS
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -1974,12 +1978,15 @@ class SqliteLocalStore:
             "UPDATE records SET uploaded = 1 WHERE batch_id = ?", (batch_id,)
         )
         self._conn.commit()
+
+    def close(self) -> None:
+        self._conn.close()
 ```
 
 - [ ] **Step 4: 运行确认通过**
 
-Run: `pytest tests/test_store.py -v`
-Expected: PASS（4 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_store.py -v`
+Expected: PASS（5 passed）
 
 - [ ] **Step 5: 提交**
 
