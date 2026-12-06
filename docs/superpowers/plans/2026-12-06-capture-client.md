@@ -326,6 +326,8 @@ class IconMatcher(Protocol):
 class DictionaryRepository(Protocol):
     def sync(self, version: int | None) -> Knowledge: ...
     def correct(self, text: str) -> str: ...
+    def correct_general(self, text: str) -> str: ...
+    def correct_skill(self, text: str) -> str: ...
 
 
 class ConfidenceScorer(Protocol):
@@ -350,8 +352,10 @@ class Uploader(Protocol):
 class ReviewQueue(Protocol):
     def enqueue(self, record: Record) -> None: ...
     def pending(self) -> list[Record]: ...
+    def items(self) -> list[tuple[int, Record]]: ...
     def replace(self, index: int, record: Record) -> None: ...
     def remove(self, index: int) -> None: ...
+    def merge(self, records: list[Record]) -> list[Record]: ...
 
 
 Reviewer = Callable[[list[Record]], list[Record]]
@@ -515,6 +519,12 @@ class FakeDictionary:
         return self.knowledge
 
     def correct(self, text: str) -> str:
+        return self.corrections.get(text, text)
+
+    def correct_general(self, text: str) -> str:
+        return self.corrections.get(text, text)
+
+    def correct_skill(self, text: str) -> str:
         return self.corrections.get(text, text)
 
 
@@ -2067,6 +2077,19 @@ def test_queue_enqueue_pending_replace_remove():
     assert q.pending() == []
 
 
+def test_merge_applies_edits_and_drops():
+    q = MemoryReviewQueue()
+    first = _record("李四")
+    second = _record("王五")
+    q.enqueue(first)
+    q.enqueue(second)
+    q.replace(0, _record("赵六"))
+    q.remove(1)
+    merged = q.merge([first, second])
+    assert len(merged) == 1
+    assert merged[0].defender == "赵六"
+
+
 def test_review_page_lists_pending_and_edits():
     q = MemoryReviewQueue()
     q.enqueue(_record())
@@ -2074,9 +2097,10 @@ def test_review_page_lists_pending_and_edits():
     client = app.test_client()
     page = client.get("/")
     assert "李四" in page.get_data(as_text=True)
-    resp = client.post("/edit/0", data={"defender": "王五"})
+    resp = client.post("/edit/0", data={"defender": "王五", "generals": "甲,乙"})
     assert resp.status_code == 302
     assert q.pending()[0].defender == "王五"
+    assert q.pending()[0].generals == ["甲", "乙"]
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -2089,16 +2113,17 @@ Expected: FAIL，`ModuleNotFoundError`
 ```python
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, dataclass, replace
 
 from flask import Flask, redirect, render_template_string, request
 
 from client.models import Record
 
-_FIELDS = (
+_SCALAR_FIELDS = (
     "attacker", "defender", "alliance", "coord",
     "occurred_at", "result", "casualties",
 )
+_LIST_FIELDS = ("generals", "troop_types", "skills")
 
 _PAGE = """
 <!doctype html>
@@ -2108,8 +2133,11 @@ _PAGE = """
 <form method="post" action="/edit/{{ i }}">
   <fieldset>
     <legend>#{{ i }} {{ r.board }} conf={{ '%.2f' % r.confidence }}</legend>
-    {% for f in fields %}
-      <label>{{ f }} <input name="{{ f }}" value="{{ r[f] if r[f] is string else r[f]|join(',') }}"></label>
+    {% for f in scalar_fields %}
+      <label>{{ f }} <input name="{{ f }}" value="{{ r[f] }}"></label>
+    {% endfor %}
+    {% for f in list_fields %}
+      <label>{{ f }} <input name="{{ f }}" value="{{ r[f]|join(',') }}"></label>
     {% endfor %}
     <button type="submit">保存</button>
   </fieldset>
@@ -2119,46 +2147,76 @@ _PAGE = """
 """
 
 
+@dataclass
+class _Entry:
+    original: Record
+    current: Record
+    dropped: bool = False
+
+
 class MemoryReviewQueue:
     def __init__(self) -> None:
-        self._items: list[Record] = []
+        self._entries: list[_Entry] = []
 
     def enqueue(self, record: Record) -> None:
-        self._items.append(record)
+        self._entries.append(_Entry(original=record, current=record))
 
     def pending(self) -> list[Record]:
-        return list(self._items)
+        return [e.current for e in self._entries if not e.dropped]
+
+    def items(self) -> list[tuple[int, Record]]:
+        return [
+            (i, e.current)
+            for i, e in enumerate(self._entries)
+            if not e.dropped
+        ]
 
     def replace(self, index: int, record: Record) -> None:
-        self._items[index] = record
+        self._entries[index].current = record
 
     def remove(self, index: int) -> None:
-        self._items.pop(index)
+        self._entries[index].dropped = True
+
+    def merge(self, records: list[Record]) -> list[Record]:
+        by_original = {id(e.original): e for e in self._entries}
+        merged: list[Record] = []
+        for record in records:
+            entry = by_original.get(id(record))
+            if entry is None:
+                merged.append(record)
+            elif not entry.dropped:
+                merged.append(entry.current)
+        return merged
 
 
 def create_app(queue: MemoryReviewQueue) -> Flask:
-    from dataclasses import asdict
-
     app = Flask(__name__)
 
     @app.get("/")
     def index():
-        items = [(i, asdict(r)) for i, r in enumerate(queue.pending())]
-        return render_template_string(_PAGE, items=items, fields=_FIELDS)
+        items = [(i, asdict(record)) for i, record in queue.items()]
+        return render_template_string(
+            _PAGE,
+            items=items,
+            scalar_fields=_SCALAR_FIELDS,
+            list_fields=_LIST_FIELDS,
+        )
 
     @app.post("/edit/<int:index>")
     def edit(index: int):
-        record = queue.pending()[index]
+        base = next((r for i, r in queue.items() if i == index), None)
+        if base is None:
+            return redirect("/")
         changes = {}
-        for field in _FIELDS:
+        for field in _SCALAR_FIELDS:
             value = request.form.get(field)
             if value is not None:
                 changes[field] = value
-        for list_field in ("generals", "troop_types", "skills"):
-            raw = request.form.get(list_field)
+        for field in _LIST_FIELDS:
+            raw = request.form.get(field)
             if raw is not None:
-                changes[list_field] = [v for v in raw.split(",") if v]
-        queue.replace(index, replace(record, **changes))
+                changes[field] = [v for v in raw.split(",") if v]
+        queue.replace(index, replace(base, **changes))
         return redirect("/")
 
     @app.post("/drop/<int:index>")
@@ -2171,8 +2229,8 @@ def create_app(queue: MemoryReviewQueue) -> Flask:
 
 - [ ] **Step 4: 运行确认通过**
 
-Run: `pytest tests/test_review.py -v`
-Expected: PASS（2 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_review.py -v`
+Expected: PASS（3 passed）
 
 - [ ] **Step 5: 提交**
 
@@ -2545,27 +2603,42 @@ class FakeQueue:
         self.items.append(r)
 
 
-def test_collect_stops_at_end_and_saves_record():
-    from tests.fakes import FakeCapture, FakeStore, FakeDictionary
+def _build(ends, scorer):
+    from tests.fakes import FakeCapture, FakeDictionary
     raw = _raw("李四")
+    queue = FakeQueue()
     collector = Collector(
         capture=FakeCapture(),
-        navigator=FakeNav([False, True]),
+        navigator=FakeNav(ends),
         cards=FakeCards([(0, 0, 100, 50)]),
         parser=type("P", (), {"parse": lambda self, f, t: raw})(),
         dictionary=FakeDictionary(),
-        scorer=FakeScorer(),
-        queue=FakeQueue(),
-        store=FakeStore(),
+        scorer=scorer,
+        queue=queue,
         template=_template(),
         threshold=0.75,
         max_cards=10,
         sleeper=lambda ms: None,
     )
-    batch_id = collector.collect("attack")
-    assert batch_id == "b1"
-    assert collector.last_records[0].defender == "李四"
-    assert collector.last_records[0].low_confidence is False
+    return collector, queue
+
+
+def test_collect_stops_at_end_and_returns_records():
+    collector, _queue = _build([False, True], FakeScorer())
+    records = collector.collect("attack")
+    assert len(records) == 2
+    assert records[0].defender == "李四"
+    assert records[0].low_confidence is False
+
+
+def test_low_confidence_records_are_enqueued():
+    class LowScorer:
+        def score(self, record):
+            return 0.1
+
+    collector, queue = _build([True], LowScorer())
+    collector.collect("attack")
+    assert len(queue.items) == 1
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -2586,7 +2659,6 @@ from client.interfaces import (
     CaptureSource,
     ConfidenceScorer,
     DictionaryRepository,
-    LocalStore,
     Navigator,
     ReviewQueue,
     TemplateParser,
@@ -2616,7 +2688,6 @@ class Collector:
         dictionary: DictionaryRepository,
         scorer: ConfidenceScorer,
         queue: ReviewQueue,
-        store: LocalStore,
         template: BoardTemplate,
         threshold: float,
         max_cards: int,
@@ -2630,7 +2701,6 @@ class Collector:
         self._dictionary = dictionary
         self._scorer = scorer
         self._queue = queue
-        self._store = store
         self._template = template
         self._threshold = threshold
         self._max_cards = max_cards
@@ -2638,31 +2708,34 @@ class Collector:
         self._jitter = jitter
         self.last_records: list[Record] = []
 
+    @staticmethod
+    def _text(raw: RawRecord, field: str) -> str:
+        result = raw.fields.get(field)
+        return result.text if result else ""
+
     def _assemble(self, raw: RawRecord) -> Record:
-        text = {}
-        for field in _TEXT_FIELDS:
-            value = raw.fields.get(field)
-            corrected = self._dictionary.correct(value.text if value else "")
-            text[field] = corrected
-        lists = {}
-        for target, sources in _LIST_FIELDS.items():
-            items = []
-            for source in sources:
-                if target == "troop_types":
-                    match = raw.icons.get(source)
-                    items.append(match.label if match else "")
-                else:
-                    value = raw.fields.get(source)
-                    items.append(self._dictionary.correct(value.text if value else ""))
-            lists[target] = items
+        text = {field: self._text(raw, field) for field in _TEXT_FIELDS}
+        lists = {
+            "generals": [
+                self._dictionary.correct_general(self._text(raw, source))
+                for source in _LIST_FIELDS["generals"]
+            ],
+            "troop_types": [
+                (raw.icons[source].label if raw.icons.get(source) else "")
+                for source in _LIST_FIELDS["troop_types"]
+            ],
+            "skills": [
+                self._dictionary.correct_skill(self._text(raw, source))
+                for source in _LIST_FIELDS["skills"]
+            ],
+        }
         return Record(board=raw.board, **text, **lists)
 
-    def collect(self, board: str) -> str:
+    def collect(self, board: str) -> list[Record]:
         self._navigator.set_template(self._template)
         self._navigator.open_board(board)
         self._sleep(random.randint(*self._jitter))
         collected: list[Record] = []
-        self.last_records = collected
         for _ in range(self._max_cards):
             frame = self._capture.screenshot()
             for _box in self._cards(frame.image):
@@ -2677,7 +2750,7 @@ class Collector:
             if self._navigator.at_end():
                 break
             self._sleep(random.randint(*self._jitter))
-        return self._store.save_batch(collected)
+        return collected
 ```
 
 - [ ] **Step 4: 写 `client/cli.py`**
@@ -2725,7 +2798,6 @@ def build_collector(config: Config, board: str) -> tuple[Collector, MemoryReview
         dictionary=HttpDictionary(config.knowledge_url),
         scorer=FieldConfidenceScorer(),
         queue=queue,
-        store=SqliteLocalStore(config.store_path),
         template=template,
         threshold=config.confidence_threshold,
         max_cards=config.max_cards_per_board,
@@ -2743,24 +2815,32 @@ def main(argv: list[str] | None = None) -> int:
     config = Config.load(args.config)
     collector, queue = build_collector(config, args.board)
     collector._dictionary.sync(None)
-    batch_id = collector.collect(args.board)
-    logger.info("采集完成，批次 %s，%d 条", batch_id, len(collector.last_records))
+    collected = collector.collect(args.board)
+    logger.info("采集完成，%d 条，待校对 %d 条", len(collected), len(queue.pending()))
 
     from client.review import create_app
 
     create_app(queue).run(port=config.review_port)
-    if collector.last_records:
-        signer = HmacSigner(config.hmac_secret)
-        uploader = HttpUploader(config.upload_url, config.upload_key, signer)
-        uploader.upload(batch_id, collector.last_records)
-        logger.info("已上传批次 %s", batch_id)
+    final = queue.merge(collected)
+    store = SqliteLocalStore(config.store_path)
+    try:
+        batch_id = store.save_batch(final)
+        logger.info("已入库批次 %s，%d 条", batch_id, len(final))
+        if final:
+            signer = HmacSigner(config.hmac_secret)
+            uploader = HttpUploader(config.upload_url, config.upload_key, signer)
+            uploader.upload(batch_id, final)
+            store.mark_uploaded(batch_id)
+            logger.info("已上传批次 %s", batch_id)
+    finally:
+        store.close()
     return 0
 ```
 
 - [ ] **Step 5: 运行确认通过**
 
-Run: `pytest tests/test_collector.py -v`
-Expected: PASS（1 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_collector.py -v`
+Expected: PASS（2 passed）
 
 - [ ] **Step 6: 提交**
 
