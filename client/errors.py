@@ -12,3 +12,7 @@ class TemplateError(CollectorError):
 
 class UploadError(CollectorError):
     """上传失败。"""
+
+
+class DictionaryError(CollectorError):
+    """词典同步或解析失败。"""
