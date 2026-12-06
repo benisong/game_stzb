@@ -11,18 +11,23 @@ class BaseParser:
     board = "base"
 
     def __init__(
-        self, template: BoardTemplate, ocr: OcrEngine, icons: IconMatcher | None
+        self,
+        template: BoardTemplate,
+        ocr: OcrEngine,
+        icons: IconMatcher | None,
+        icon_candidates: list[tuple[str, np.ndarray]] | None = None,
     ) -> None:
         self.template = template
         self.ocr = ocr
         self.icons = icons
+        self.icon_candidates = icon_candidates or []
 
     @staticmethod
     def crop(image: np.ndarray, region: Region) -> np.ndarray:
         h, w = image.shape[:2]
         x, y, rw, rh = region
-        x0 = int(x * w)
-        y0 = int(y * h)
+        x0 = max(0, int(x * w))
+        y0 = max(0, int(y * h))
         x1 = min(w, x0 + max(1, int(rw * w)))
         y1 = min(h, y0 + max(1, int(rh * h)))
         return image[y0:y1, x0:x1]
@@ -36,7 +41,9 @@ class BaseParser:
             if self.icons is None:
                 icons[name] = MatchResult(label="", confidence=0.0)
             else:
-                icons[name] = self.icons.match(self.crop(frame.image, region), [])
+                icons[name] = self.icons.match(
+                    self.crop(frame.image, region), self.icon_candidates
+                )
         return RawRecord(
             board=template.board,
             fields=fields,

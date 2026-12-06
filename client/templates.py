@@ -36,12 +36,17 @@ class BoardTemplate:
 def _region(value: list[float]) -> Region:
     if len(value) != 4:
         raise TemplateError("区域必须为 [x,y,w,h]")
-    return (float(value[0]), float(value[1]), float(value[2]), float(value[3]))
+    x, y, w, h = (float(v) for v in value)
+    if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0 and 0.0 < w <= 1.0 and 0.0 < h <= 1.0):
+        raise TemplateError("区域必须落在 [0,1] 且宽高为正")
+    return (x, y, w, h)
 
 
 def load_template(path: Path) -> BoardTemplate:
-    data = json.loads(path.read_text(encoding="utf-8"))
     try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise TemplateError("模板根必须是对象")
         end = data["end_marker"]
         scroll = data["scroll"]
         return BoardTemplate(
@@ -60,5 +65,7 @@ def load_template(path: Path) -> BoardTemplate:
                 duration_ms=int(scroll["duration_ms"]),
             ),
         )
-    except KeyError as exc:
-        raise TemplateError(f"模板缺少字段: {exc}") from exc
+    except TemplateError:
+        raise
+    except (KeyError, TypeError, ValueError, AttributeError, OSError) as exc:
+        raise TemplateError(f"模板格式错误: {exc}") from exc
