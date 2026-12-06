@@ -1,6 +1,9 @@
-import numpy as np
+import subprocess
 
-from client.adb import AdbCapture
+import numpy as np
+import pytest
+
+from client.adb import AdbCapture, _default_runner
 from client.errors import DeviceOfflineError
 
 PNG_1x1 = bytes.fromhex(
@@ -53,8 +56,48 @@ def test_swipe_builds_input_command_with_duration():
 def test_offline_raises():
     runner = FakeRunner(fail=True)
     cap = AdbCapture("127.0.0.1:16384", runner=runner)
-    try:
+    with pytest.raises(DeviceOfflineError):
         cap.screenshot()
-        assert False, "should raise"
-    except DeviceOfflineError:
-        pass
+
+
+class _Proc:
+    def __init__(self, returncode: int, stdout: bytes = b"", stderr: bytes = b"") -> None:
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def test_default_runner_returns_stdout(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Proc(0, b"out"))
+    assert _default_runner(["-s", "x", "shell"]) == b"out"
+
+
+def test_default_runner_nonzero_raises(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Proc(1, b"", b"err"))
+    with pytest.raises(DeviceOfflineError, match="err"):
+        _default_runner([])
+
+
+def test_default_runner_oserror_raises(monkeypatch):
+    def boom(*a, **k):
+        raise OSError("no adb")
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    with pytest.raises(DeviceOfflineError):
+        _default_runner([])
+
+
+def test_default_runner_timeout_raises(monkeypatch):
+    def boom(*a, **k):
+        raise subprocess.TimeoutExpired("adb", 1)
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    with pytest.raises(DeviceOfflineError):
+        _default_runner([])
+
+
+def test_screenshot_bad_png_raises():
+    runner = FakeRunner(out=b"not a png")
+    cap = AdbCapture("127.0.0.1:16384", runner=runner)
+    with pytest.raises(DeviceOfflineError):
+        cap.screenshot()
