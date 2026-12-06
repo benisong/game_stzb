@@ -150,8 +150,8 @@ dev = ["pytest>=8.0"]
 [project.scripts]
 shuaitu-collect = "client.cli:main"
 
-[tool.setuptools]
-packages = ["client"]
+[tool.setuptools.packages.find]
+include = ["client*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
@@ -276,7 +276,7 @@ class Knowledge:
 ```python
 from __future__ import annotations
 
-from typing import Callable, Protocol
+from typing import TYPE_CHECKING, Callable, Protocol
 
 import numpy as np
 
@@ -288,6 +288,9 @@ from client.models import (
     Record,
     TextResult,
 )
+
+if TYPE_CHECKING:
+    from client.templates import BoardTemplate
 
 
 class CaptureSource(Protocol):
@@ -360,8 +363,8 @@ knowledge_url: "https://example.com/api/knowledge"
 upload_url: "https://example.com/api/batch"
 upload_key: "CHANGE_ME"
 hmac_secret: "CHANGE_ME"
-boards_dir: "config/boards"
-store_path: "data/local.db"
+boards_dir: "boards"
+store_path: "../data/local.db"
 review_port: 8765
 confidence_threshold: 0.75
 review_timeout_seconds: 1800
