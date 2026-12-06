@@ -1897,6 +1897,33 @@ def test_pending_batches_persist_across_reopen(tmp_path: Path):
     reopened = SqliteLocalStore(db)
     assert batch_id in reopened.pending_batches()
     reopened.close()
+
+
+def test_context_manager_closes_store(tmp_path: Path):
+    db = tmp_path / "local.db"
+    with SqliteLocalStore(db) as store:
+        batch_id = store.save_batch([_record()])
+    with SqliteLocalStore(db) as reopened:
+        assert batch_id in reopened.pending_batches()
+
+
+def test_saved_record_has_signature_and_roundtrips(tmp_path: Path):
+    store = SqliteLocalStore(tmp_path / "local.db")
+    record = _record()
+    batch_id = store.save_batch([record])
+    assert record.signature
+    loaded = store.load_batch(batch_id)[0]
+    assert loaded.signature == record.signature
+    assert loaded.defender == record.defender
+    store.close()
+
+
+def test_pending_batches_fifo(tmp_path: Path):
+    store = SqliteLocalStore(tmp_path / "local.db")
+    first = store.save_batch([_record()])
+    second = store.save_batch([_record(defender="王五")])
+    assert store.pending_batches() == [first, second]
+    store.close()
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -1947,19 +1974,25 @@ class SqliteLocalStore:
 
     def save_batch(self, records: list[Record]) -> str:
         batch_id = uuid.uuid4().hex
-        for record in records:
-            signature = record_signature(record)
-            record.signature = signature
-            self._conn.execute(
-                "INSERT OR IGNORE INTO records (batch_id, signature, payload) VALUES (?,?,?)",
-                (batch_id, signature, json.dumps(record.to_dict(), ensure_ascii=False)),
-            )
-        self._conn.commit()
+        with self._conn:
+            for record in records:
+                signature = record_signature(record)
+                record.signature = signature
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO records "
+                    "(batch_id, signature, payload) VALUES (?,?,?)",
+                    (
+                        batch_id,
+                        signature,
+                        json.dumps(record.to_dict(), ensure_ascii=False),
+                    ),
+                )
         return batch_id
 
     def pending_batches(self) -> list[str]:
         rows = self._conn.execute(
-            "SELECT DISTINCT batch_id FROM records WHERE uploaded = 0"
+            "SELECT batch_id FROM records WHERE uploaded = 0 "
+            "GROUP BY batch_id ORDER BY MIN(rowid)"
         ).fetchall()
         return [r[0] for r in rows]
 
@@ -1981,12 +2014,18 @@ class SqliteLocalStore:
 
     def close(self) -> None:
         self._conn.close()
+
+    def __enter__(self) -> "SqliteLocalStore":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 ```
 
 - [ ] **Step 4: 运行确认通过**
 
 Run: `.venv\Scripts\python.exe -m pytest tests/test_store.py -v`
-Expected: PASS（5 passed）
+Expected: PASS（8 passed）
 
 - [ ] **Step 5: 提交**
 
@@ -2795,3 +2834,4 @@ git commit -m "docs: 客户端使用说明与示例配置"
 - 兵种图标候选模板（`BaseParser(icon_candidates=...)`）需在集成阶段从知识库/图标资源目录加载后注入；当前默认空，故生产环境图标标签为空，属已知待接线项。
 - `Collector` 只能对武将名用 `correct_general`、对战法用 `correct_skill`；玩家名/同盟/坐标等自由文本**不得**做模糊纠正，避免把不同短名误纠。短名（≤2 字）模糊匹配本质上存在歧义，属已知限制，靠人工校对兜底。
 - `FieldConfidenceScorer` 实际是“完整度”而非 OCR 置信度（仅按字段是否填满计分）。集成阶段应把 OCR/图标置信度一并纳入低置信度判定（例如低于 OCR 分数阈值即入校对），当前命名沿用计划。
+- 本地存储按批内签名去重；跨批次的相同战报会各成一批，最终由服务端按玩家+阵容签名去重（设计文档 §4.3）。本地库无 schema 迁移机制，改动 `Record` 字段需处理旧数据。
