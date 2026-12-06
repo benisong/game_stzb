@@ -75,9 +75,11 @@ C:\Users\beni3\claude\shuaitu-intel\
 - Create: `C:\Users\beni3\claude\shuaitu-intel\client\interfaces.py`
 - Create: `C:\Users\beni3\claude\shuaitu-intel\client\config.py`
 - Create: `C:\Users\beni3\claude\shuaitu-intel\config\app.example.yaml`
+- Create: `C:\Users\beni3\claude\shuaitu-intel\.gitignore`
 - Create: `C:\Users\beni3\claude\shuaitu-intel\tests\conftest.py`
 - Create: `C:\Users\beni3\claude\shuaitu-intel\tests\fakes.py`
 - Test: `C:\Users\beni3\claude\shuaitu-intel\tests\test_models.py`
+- Test: `C:\Users\beni3\claude\shuaitu-intel\tests\test_config.py`
 
 - [ ] **Step 1: 写失败测试 `tests/test_models.py`**
 
@@ -125,6 +127,10 @@ Expected: FAIL，`ModuleNotFoundError: No module named 'client.models'`
 - [ ] **Step 3: 写 `pyproject.toml`**
 
 ```toml
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "shuaitu-intel-client"
 version = "0.1.0"
@@ -143,6 +149,9 @@ dev = ["pytest>=8.0"]
 
 [project.scripts]
 shuaitu-collect = "client.cli:main"
+
+[tool.setuptools]
+packages = ["client"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
@@ -184,7 +193,7 @@ from typing import Any
 import numpy as np
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Frame:
     image: np.ndarray
     width: int
@@ -203,7 +212,7 @@ class MatchResult:
     confidence: float
 
 
-@dataclass
+@dataclass(eq=False)
 class RawRecord:
     board: str
     fields: dict[str, TextResult]
@@ -294,7 +303,7 @@ class Navigator(Protocol):
 
 
 class TemplateParser(Protocol):
-    def parse(self, frame: Frame, template: "Template") -> RawRecord: ...
+    def parse(self, frame: Frame, template: "BoardTemplate") -> RawRecord: ...
 
 
 class OcrEngine(Protocol):
@@ -328,7 +337,7 @@ class Signer(Protocol):
 
 
 class Uploader(Protocol):
-    def upload(self, batch_id: str, records: list[Record], signer: Signer) -> None: ...
+    def upload(self, batch_id: str, records: list[Record]) -> None: ...
 
 
 class ReviewQueue(Protocol):
@@ -339,28 +348,9 @@ class ReviewQueue(Protocol):
 
 
 Reviewer = Callable[[list[Record]], list[Record]]
-
-
-class Template(Protocol):
-    board: str
-    fields: dict[str, tuple[float, float, float, float]]
-    icon_regions: dict[str, tuple[float, float, float, float]]
-    end_marker: "EndMarker"
-    scroll: "ScrollSpec"
-
-
-class EndMarker(Protocol):
-    region: tuple[float, float, float, float]
-    template: str
-    threshold: float
-
-
-class ScrollSpec(Protocol):
-    x: float
-    y1: float
-    y2: float
-    duration_ms: int
 ```
+
+> 模板的原型（`BoardTemplate`/`EndMarker`/`ScrollSpec`）由 Task 4 的 `client.templates` 提供，此处不重复定义，`TemplateParser` 以字符串前向引用它们。
 
 - [ ] **Step 8: 写 `config/app.example.yaml`**
 
@@ -405,22 +395,45 @@ class Config:
     max_cards_per_board: int = 300
     jitter_ms: tuple[int, int] = (80, 260)
 
+    _REQUIRED = (
+        "adb_serial", "knowledge_url", "upload_url", "upload_key",
+        "hmac_secret", "boards_dir", "store_path",
+    )
+
     @classmethod
     def load(cls, path: Path) -> "Config":
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("配置根必须是映射")
+        missing = [k for k in cls._REQUIRED if k not in data]
+        if missing:
+            raise ValueError(f"配置缺少字段: {', '.join(missing)}")
+        jitter = data.get("jitter_ms", (80, 260))
+        if (
+            not isinstance(jitter, (list, tuple))
+            or len(jitter) != 2
+            or not all(isinstance(v, int) for v in jitter)
+        ):
+            raise ValueError("jitter_ms 必须是两个整数")
+        base = path.parent
+
+        def resolve(value: str) -> Path:
+            p = Path(value)
+            return p if p.is_absolute() else base / p
+
         return cls(
             adb_serial=data["adb_serial"],
             knowledge_url=data["knowledge_url"],
             upload_url=data["upload_url"],
             upload_key=data["upload_key"],
             hmac_secret=data["hmac_secret"],
-            boards_dir=Path(data["boards_dir"]),
-            store_path=Path(data["store_path"]),
+            boards_dir=resolve(data["boards_dir"]),
+            store_path=resolve(data["store_path"]),
             review_port=int(data.get("review_port", 8765)),
             confidence_threshold=float(data.get("confidence_threshold", 0.75)),
             review_timeout_seconds=int(data.get("review_timeout_seconds", 1800)),
             max_cards_per_board=int(data.get("max_cards_per_board", 300)),
-            jitter_ms=tuple(data.get("jitter_ms", (80, 260))),
+            jitter_ms=(jitter[0], jitter[1]),
         )
 ```
 
@@ -527,7 +540,7 @@ class FakeUploader:
     def __init__(self) -> None:
         self.sent: list[str] = []
 
-    def upload(self, batch_id: str, records: list[Record], signer) -> None:
+    def upload(self, batch_id: str, records: list[Record]) -> None:
         self.sent.append(batch_id)
 
 
@@ -539,17 +552,76 @@ class FakeParser:
         return self.records.pop(0)
 ```
 
+- [ ] **Step 11b: 写 `.gitignore`**
+
+```gitignore
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.egg-info/
+data/
+```
+
+- [ ] **Step 11c: 写 `tests/test_config.py`**
+
+```python
+from pathlib import Path
+
+import pytest
+
+from client.config import Config
+
+_GOOD = """
+adb_serial: "127.0.0.1:16384"
+knowledge_url: "https://x/k"
+upload_url: "https://x/u"
+upload_key: "k"
+hmac_secret: "s"
+boards_dir: "../config/boards"
+store_path: "../data/local.db"
+"""
+
+
+def test_load_resolves_paths_relative_to_config(tmp_path: Path):
+    p = tmp_path / "app.yaml"
+    p.write_text(_GOOD, encoding="utf-8")
+    cfg = Config.load(p)
+    assert cfg.boards_dir == tmp_path.parent / "config/boards"
+    assert cfg.jitter_ms == (80, 260)
+
+
+def test_load_validates_jitter(tmp_path: Path):
+    p = tmp_path / "app.yaml"
+    p.write_text(_GOOD + "\njitter_ms: [1]\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        Config.load(p)
+
+
+def test_load_reports_missing_keys(tmp_path: Path):
+    p = tmp_path / "app.yaml"
+    p.write_text("adb_serial: x\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="缺少字段"):
+        Config.load(p)
+```
+
 - [ ] **Step 12: 运行测试确认通过**
 
-Run: `pytest tests/test_models.py -v`
-Expected: PASS（3 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_models.py tests/test_config.py -v`
+Expected: PASS（6 passed）
 
 - [ ] **Step 13: 提交**
 
 ```bash
-git add pyproject.toml config/app.example.yaml client tests
-git commit -m "feat: 客户端骨架、数据模型与接口"
+git -C "C:\Users\beni3\claude\shuaitu-intel" rm -r --cached client/__pycache__ tests/__pycache__ 2>$null
+git -C "C:\Users\beni3\claude\shuaitu-intel" add .gitignore pyproject.toml config/app.example.yaml client tests
+git -C "C:\Users\beni3\claude\shuaitu-intel" commit -m "feat: 客户端骨架、数据模型、接口与配置"
 ```
+
+- [ ] **Step 14: 验证可安装**
+
+Run: `.venv\Scripts\python.exe -m pip install -e . --no-deps -q`
+Expected: 成功（无 "Multiple top-level packages" 错误）
 
 ---
 
@@ -1794,8 +1866,10 @@ def test_signer_matches_hmac():
 
 def test_upload_posts_batch_with_signature():
     session = FakeSession()
-    uploader = HttpUploader("https://x/api/batch", "key", session=session)
-    uploader.upload("b1", [_record()], HmacSigner("secret"))
+    uploader = HttpUploader(
+        "https://x/api/batch", "key", HmacSigner("secret"), session=session
+    )
+    uploader.upload("b1", [_record()])
     url, data, headers = session.posts[0]
     assert url == "https://x/api/batch"
     assert headers["X-Upload-Key"] == "key"
@@ -1834,12 +1908,15 @@ class HmacSigner:
 
 
 class HttpUploader:
-    def __init__(self, url: str, upload_key: str, session: Any | None = None) -> None:
+    def __init__(
+        self, url: str, upload_key: str, signer: Any, session: Any | None = None
+    ) -> None:
         self._url = url
         self._key = upload_key
+        self._signer = signer
         self._session = session or requests.Session()
 
-    def upload(self, batch_id: str, records: list[Record], signer: Any) -> None:
+    def upload(self, batch_id: str, records: list[Record]) -> None:
         payload = {
             "batch_id": batch_id,
             "reports": [r.to_dict() for r in records],
@@ -1848,7 +1925,7 @@ class HttpUploader:
         headers = {
             "Content-Type": "application/json",
             "X-Upload-Key": self._key,
-            "X-Signature": signer.sign(body),
+            "X-Signature": self._signer.sign(body),
         }
         resp = self._session.post(self._url, data=body, headers=headers, timeout=60)
         resp.raise_for_status()
@@ -2308,8 +2385,8 @@ def main(argv: list[str] | None = None) -> int:
     create_app(queue).run(port=config.review_port)
     if collector.last_records:
         signer = HmacSigner(config.hmac_secret)
-        uploader = HttpUploader(config.upload_url, config.upload_key)
-        uploader.upload(batch_id, collector.last_records, signer)
+        uploader = HttpUploader(config.upload_url, config.upload_key, signer)
+        uploader.upload(batch_id, collector.last_records)
         logger.info("已上传批次 %s", batch_id)
     return 0
 ```
