@@ -2055,6 +2055,8 @@ git commit -m "feat: SQLite 本地存储与批内去重"
 - [ ] **Step 1: 写失败测试 `tests/test_review.py`**
 
 ```python
+import copy
+
 from client.models import Record
 from client.review import MemoryReviewQueue, create_app
 
@@ -2088,6 +2090,22 @@ def test_merge_applies_edits_and_drops():
     merged = q.merge([first, second])
     assert len(merged) == 1
     assert merged[0].defender == "赵六"
+
+
+def test_merge_works_with_copied_records():
+    q = MemoryReviewQueue()
+    first = _record("李四")
+    q.enqueue(first)
+    q.replace(0, _record("赵六"))
+    merged = q.merge([copy.deepcopy(first)])
+    assert merged[0].defender == "赵六"
+
+
+def test_out_of_range_drop_is_noop():
+    q = MemoryReviewQueue()
+    q.enqueue(_record())
+    q.remove(99)
+    assert len(q.pending()) == 1
 
 
 def test_review_page_lists_pending_and_edits():
@@ -2154,6 +2172,15 @@ class _Entry:
     dropped: bool = False
 
 
+def _record_key(record: Record) -> tuple:
+    return (
+        record.board, record.attacker, record.defender, record.alliance,
+        record.coord, tuple(record.generals), tuple(record.troop_types),
+        tuple(record.skills), record.occurred_at, record.result,
+        record.casualties,
+    )
+
+
 class MemoryReviewQueue:
     def __init__(self) -> None:
         self._entries: list[_Entry] = []
@@ -2172,16 +2199,18 @@ class MemoryReviewQueue:
         ]
 
     def replace(self, index: int, record: Record) -> None:
-        self._entries[index].current = record
+        if 0 <= index < len(self._entries):
+            self._entries[index].current = record
 
     def remove(self, index: int) -> None:
-        self._entries[index].dropped = True
+        if 0 <= index < len(self._entries):
+            self._entries[index].dropped = True
 
     def merge(self, records: list[Record]) -> list[Record]:
-        by_original = {id(e.original): e for e in self._entries}
+        by_original = {_record_key(e.original): e for e in self._entries}
         merged: list[Record] = []
         for record in records:
-            entry = by_original.get(id(record))
+            entry = by_original.get(_record_key(record))
             if entry is None:
                 merged.append(record)
             elif not entry.dropped:
@@ -2215,7 +2244,7 @@ def create_app(queue: MemoryReviewQueue) -> Flask:
         for field in _LIST_FIELDS:
             raw = request.form.get(field)
             if raw is not None:
-                changes[field] = [v for v in raw.split(",") if v]
+                changes[field] = [v.strip() for v in raw.split(",") if v.strip()]
         queue.replace(index, replace(base, **changes))
         return redirect("/")
 
@@ -2230,7 +2259,7 @@ def create_app(queue: MemoryReviewQueue) -> Flask:
 - [ ] **Step 4: 运行确认通过**
 
 Run: `.venv\Scripts\python.exe -m pytest tests/test_review.py -v`
-Expected: PASS（3 passed）
+Expected: PASS（5 passed）
 
 - [ ] **Step 5: 提交**
 
@@ -2820,7 +2849,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from client.review import create_app
 
-    create_app(queue).run(port=config.review_port)
+    create_app(queue).run(port=config.review_port, threaded=False)
     final = queue.merge(collected)
     store = SqliteLocalStore(config.store_path)
     try:
@@ -2915,3 +2944,4 @@ git commit -m "docs: 客户端使用说明与示例配置"
 - `Collector` 只能对武将名用 `correct_general`、对战法用 `correct_skill`；玩家名/同盟/坐标等自由文本**不得**做模糊纠正，避免把不同短名误纠。短名（≤2 字）模糊匹配本质上存在歧义，属已知限制，靠人工校对兜底。
 - `FieldConfidenceScorer` 实际是“完整度”而非 OCR 置信度（仅按字段是否填满计分）。集成阶段应把 OCR/图标置信度一并纳入低置信度判定（例如低于 OCR 分数阈值即入校对），当前命名沿用计划。
 - 本地存储按批内签名去重；跨批次的相同战报会各成一批，最终由服务端按玩家+阵容签名去重（设计文档 §4.3）。本地库无 schema 迁移机制，改动 `Record` 字段需处理旧数据。
+- 本地校对页仅绑定 127.0.0.1、单线程（`threaded=False`），无 CSRF/鉴权；仅作单机自用，不暴露到局域网。
