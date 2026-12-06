@@ -38,19 +38,25 @@ class SqliteLocalStore:
 
     def save_batch(self, records: list[Record]) -> str:
         batch_id = uuid.uuid4().hex
-        for record in records:
-            signature = record_signature(record)
-            record.signature = signature
-            self._conn.execute(
-                "INSERT OR IGNORE INTO records (batch_id, signature, payload) VALUES (?,?,?)",
-                (batch_id, signature, json.dumps(record.to_dict(), ensure_ascii=False)),
-            )
-        self._conn.commit()
+        with self._conn:
+            for record in records:
+                signature = record_signature(record)
+                record.signature = signature
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO records "
+                    "(batch_id, signature, payload) VALUES (?,?,?)",
+                    (
+                        batch_id,
+                        signature,
+                        json.dumps(record.to_dict(), ensure_ascii=False),
+                    ),
+                )
         return batch_id
 
     def pending_batches(self) -> list[str]:
         rows = self._conn.execute(
-            "SELECT DISTINCT batch_id FROM records WHERE uploaded = 0"
+            "SELECT batch_id FROM records WHERE uploaded = 0 "
+            "GROUP BY batch_id ORDER BY MIN(rowid)"
         ).fetchall()
         return [r[0] for r in rows]
 
@@ -72,3 +78,9 @@ class SqliteLocalStore:
 
     def close(self) -> None:
         self._conn.close()
+
+    def __enter__(self) -> "SqliteLocalStore":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()

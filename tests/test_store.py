@@ -43,3 +43,30 @@ def test_pending_batches_persist_across_reopen(tmp_path: Path):
     reopened = SqliteLocalStore(db)
     assert batch_id in reopened.pending_batches()
     reopened.close()
+
+
+def test_context_manager_closes_store(tmp_path: Path):
+    db = tmp_path / "local.db"
+    with SqliteLocalStore(db) as store:
+        batch_id = store.save_batch([_record()])
+    with SqliteLocalStore(db) as reopened:
+        assert batch_id in reopened.pending_batches()
+
+
+def test_saved_record_has_signature_and_roundtrips(tmp_path: Path):
+    store = SqliteLocalStore(tmp_path / "local.db")
+    record = _record()
+    batch_id = store.save_batch([record])
+    assert record.signature
+    loaded = store.load_batch(batch_id)[0]
+    assert loaded.signature == record.signature
+    assert loaded.defender == record.defender
+    store.close()
+
+
+def test_pending_batches_fifo(tmp_path: Path):
+    store = SqliteLocalStore(tmp_path / "local.db")
+    first = store.save_batch([_record()])
+    second = store.save_batch([_record(defender="王五")])
+    assert store.pending_batches() == [first, second]
+    store.close()
