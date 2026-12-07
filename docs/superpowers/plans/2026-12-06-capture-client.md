@@ -2463,9 +2463,11 @@ class FakeCapture:
     def __init__(self):
         self.taps = []
         self.swipes = []
+        self.shots = 0
 
     def screenshot(self):
         from client.models import Frame
+        self.shots += 1
         return Frame(np.zeros((100, 100, 3), dtype=np.uint8), 100, 100)
 
     def tap(self, x, y):
@@ -2483,11 +2485,11 @@ class FakeEndDetector:
         return self.results.pop(0)
 
 
-def test_open_board_taps_entry():
+def test_open_board_taps_entries_in_order():
     cap = FakeCapture()
     nav = TapNavigator(cap, {"attack": [(10, 20), (30, 40)]}, FakeEndDetector([]))
     nav.open_board("attack")
-    assert cap.taps == [(10, 20)]
+    assert cap.taps == [(10, 20), (30, 40)]
 
 
 def test_advance_swipes_using_template():
@@ -2504,6 +2506,16 @@ def test_at_end_delegates_to_detector():
     nav.set_template(TEMPLATE)
     assert nav.at_end() is False
     assert nav.at_end() is True
+
+
+def test_at_end_takes_fresh_screenshot_after_advance():
+    cap = FakeCapture()
+    nav = TapNavigator(cap, {}, FakeEndDetector([True]))
+    nav.set_template(TEMPLATE)
+    nav.advance()
+    assert cap.shots == 1
+    nav.at_end()
+    assert cap.shots == 2
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -2538,7 +2550,6 @@ class TapNavigator:
         self._entries = entries
         self._end_detector = end_detector
         self._template: BoardTemplate | None = None
-        self._last: Frame | None = None
 
     def set_template(self, template: BoardTemplate) -> None:
         self._template = template
@@ -2551,7 +2562,6 @@ class TapNavigator:
         if self._template is None:
             raise RuntimeError("未设置模板")
         frame = self._capture.screenshot()
-        self._last = frame
         spec = self._template.scroll
         self._capture.swipe(
             int(spec.x * frame.width),
@@ -2564,15 +2574,14 @@ class TapNavigator:
     def at_end(self) -> bool:
         if self._template is None:
             raise RuntimeError("未设置模板")
-        frame = self._last or self._capture.screenshot()
-        self._last = None
+        frame = self._capture.screenshot()
         return self._end_detector.is_end(frame, self._template.end_marker)
 ```
 
 - [ ] **Step 4: 运行确认通过**
 
-Run: `pytest tests/test_navigator.py -v`
-Expected: PASS（3 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_navigator.py -v`
+Expected: PASS（4 passed）
 
 - [ ] **Step 5: 提交**
 
