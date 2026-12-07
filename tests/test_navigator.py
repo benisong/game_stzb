@@ -37,24 +37,38 @@ class FakeEndDetector:
         return self.results.pop(0)
 
 
+class RecordingSleeper:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, seconds):
+        self.calls.append(seconds)
+
+
 def test_open_board_taps_entries_in_order():
     cap = FakeCapture()
-    nav = TapNavigator(cap, {"attack": [(10, 20), (30, 40)]}, FakeEndDetector([]))
+    sleeper = RecordingSleeper()
+    nav = TapNavigator(
+        cap, {"attack": [(10, 20), (30, 40)]}, FakeEndDetector([]), sleeper=sleeper
+    )
     nav.open_board("attack")
     assert cap.taps == [(10, 20), (30, 40)]
+    assert sleeper.calls == [0.4]
 
 
 def test_advance_swipes_using_template():
     cap = FakeCapture()
-    nav = TapNavigator(cap, {}, FakeEndDetector([]))
+    sleeper = RecordingSleeper()
+    nav = TapNavigator(cap, {}, FakeEndDetector([]), sleeper=sleeper)
     nav.set_template(TEMPLATE)
     nav.advance()
     assert cap.swipes == [(50, 80, 50, 30, 200)]
+    assert sleeper.calls == [0.5]
 
 
 def test_at_end_delegates_to_detector():
     cap = FakeCapture()
-    nav = TapNavigator(cap, {}, FakeEndDetector([False, True]))
+    nav = TapNavigator(cap, {}, FakeEndDetector([False, True]), sleeper=lambda s: None)
     nav.set_template(TEMPLATE)
     assert nav.at_end() is False
     assert nav.at_end() is True
@@ -62,7 +76,7 @@ def test_at_end_delegates_to_detector():
 
 def test_at_end_takes_fresh_screenshot_after_advance():
     cap = FakeCapture()
-    nav = TapNavigator(cap, {}, FakeEndDetector([True]))
+    nav = TapNavigator(cap, {}, FakeEndDetector([True]), sleeper=lambda s: None)
     nav.set_template(TEMPLATE)
     nav.advance()
     assert cap.shots == 1

@@ -14,7 +14,7 @@ from client.models import (
 )
 
 if TYPE_CHECKING:
-    from client.templates import BoardTemplate
+    from client.templates import BoardTemplate, EndMarker
 
 
 class CaptureSource(Protocol):
@@ -24,9 +24,14 @@ class CaptureSource(Protocol):
 
 
 class Navigator(Protocol):
+    def set_template(self, template: "BoardTemplate") -> None: ...
     def open_board(self, board: str) -> None: ...
     def advance(self) -> None: ...
     def at_end(self) -> bool: ...
+
+
+class EndDetector(Protocol):
+    def is_end(self, frame: Frame, marker: "EndMarker") -> bool: ...
 
 
 class TemplateParser(Protocol):
