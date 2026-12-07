@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from dataclasses import asdict, dataclass, replace
 
 from flask import Flask, redirect, render_template_string, request
@@ -31,6 +32,7 @@ _PAGE = """
 </form>
 <form method="post" action="/drop/{{ i }}"><button>删除</button></form>
 {% endfor %}
+<form method="post" action="/finish"><button>完成校对并提交</button></form>
 """
 
 
@@ -53,6 +55,13 @@ def _record_key(record: Record) -> tuple:
 class MemoryReviewQueue:
     def __init__(self) -> None:
         self._entries: list[_Entry] = []
+        self._finished = threading.Event()
+
+    def finish(self) -> None:
+        self._finished.set()
+
+    def wait_finished(self, timeout: float | None = None) -> bool:
+        return self._finished.wait(timeout)
 
     def enqueue(self, record: Record) -> None:
         self._entries.append(_Entry(original=record, current=record))
@@ -121,5 +130,10 @@ def create_app(queue: MemoryReviewQueue) -> Flask:
     def drop(index: int):
         queue.remove(index)
         return redirect("/")
+
+    @app.post("/finish")
+    def finish():
+        queue.finish()
+        return "校对完成，可关闭页面"
 
     return app

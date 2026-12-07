@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import argparse
 import logging
+import threading
 from pathlib import Path
+
+from werkzeug.serving import make_server
 
 from client.adb import AdbCapture
 from client.cards import detect_cards
@@ -14,7 +17,7 @@ from client.icons import OpenCvIconMatcher
 from client.navigator import TapNavigator
 from client.ocr import PaddleOcrEngine
 from client.parsers.attack import AttackParser
-from client.review import MemoryReviewQueue
+from client.review import MemoryReviewQueue, create_app
 from client.store import SqliteLocalStore
 from client.templates import load_template
 from client.upload import HttpUploader, HmacSigner
@@ -43,9 +46,18 @@ def build_collector(config: Config, board: str) -> tuple[Collector, MemoryReview
         template=template,
         threshold=config.confidence_threshold,
         max_cards=config.max_cards_per_board,
-        jitter=config.jitter_ms,
+        jitter_ms=config.jitter_ms,
     )
     return collector, queue
+
+
+def serve_review(queue: MemoryReviewQueue, port: int, timeout: float) -> None:
+    server = make_server("127.0.0.1", port, create_app(queue))
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    queue.wait_finished(timeout)
+    server.shutdown()
+    worker.join()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -60,9 +72,10 @@ def main(argv: list[str] | None = None) -> int:
     collected = collector.collect(args.board)
     logger.info("采集完成，%d 条，待校对 %d 条", len(collected), len(queue.pending()))
 
-    from client.review import create_app
-
-    create_app(queue).run(port=config.review_port, threaded=False)
+    try:
+        serve_review(queue, config.review_port, config.review_timeout_seconds)
+    except KeyboardInterrupt:
+        logger.warning("校对被中断，保存当前已采集数据")
     final = queue.merge(collected)
     store = SqliteLocalStore(config.store_path)
     try:
@@ -71,9 +84,12 @@ def main(argv: list[str] | None = None) -> int:
         if final:
             signer = HmacSigner(config.hmac_secret)
             uploader = HttpUploader(config.upload_url, config.upload_key, signer)
-            uploader.upload(batch_id, final)
-            store.mark_uploaded(batch_id)
-            logger.info("已上传批次 %s", batch_id)
+            try:
+                uploader.upload(batch_id, final)
+                store.mark_uploaded(batch_id)
+                logger.info("已上传批次 %s", batch_id)
+            finally:
+                uploader.close()
     finally:
         store.close()
     return 0

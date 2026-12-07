@@ -141,3 +141,26 @@ def test_parser_receives_cropped_card_frame():
     )
     collector.collect("attack")
     assert parser.sizes == [(100, 50)]
+
+
+def test_jitter_is_applied_in_seconds():
+    from tests.fakes import FakeCapture, FakeDictionary
+
+    calls = []
+    collector = Collector(
+        capture=FakeCapture(),
+        navigator=FakeNav([True]),
+        cards=FakeCards([(0, 0, 100, 50)]),
+        parser=type("P", (), {"parse": lambda self, f, t: _raw("李四")})(),
+        dictionary=FakeDictionary(),
+        scorer=FakeScorer(),
+        queue=FakeQueue(),
+        template=_template(),
+        threshold=0.75,
+        max_cards=10,
+        sleeper=calls.append,
+        jitter_ms=(80, 260),
+    )
+    collector.collect("attack")
+    assert len(calls) == 1
+    assert 0.08 <= calls[0] <= 0.26

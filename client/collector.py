@@ -40,8 +40,8 @@ class Collector:
         template: BoardTemplate,
         threshold: float,
         max_cards: int,
-        sleeper: Callable[[int], None] = time.sleep,
-        jitter: tuple[int, int] = (80, 260),
+        sleeper: Callable[[float], None] = time.sleep,
+        jitter_ms: tuple[int, int] = (80, 260),
     ) -> None:
         self._capture = capture
         self._navigator = navigator
@@ -54,7 +54,10 @@ class Collector:
         self._threshold = threshold
         self._max_cards = max_cards
         self._sleep = sleeper
-        self._jitter = jitter
+        self._jitter_ms = jitter_ms
+
+    def _pause(self) -> None:
+        self._sleep(random.randint(*self._jitter_ms) / 1000.0)
 
     def sync_dictionary(self, version: int | None) -> None:
         self._dictionary.sync(version)
@@ -85,11 +88,20 @@ class Collector:
     def collect(self, board: str) -> list[Record]:
         self._navigator.set_template(self._template)
         self._navigator.open_board(board)
-        self._sleep(random.randint(*self._jitter))
+        self._pause()
         collected: list[Record] = []
         for _ in range(self._max_cards):
             frame = self._capture.screenshot()
+            image_height, image_width = frame.image.shape[:2]
             for x, y, width, height in self._cards(frame.image):
+                if len(collected) >= self._max_cards:
+                    break
+                x = max(0, x)
+                y = max(0, y)
+                width = min(width, image_width - x)
+                height = min(height, image_height - y)
+                if width <= 0 or height <= 0:
+                    continue
                 card = frame.image[y:y + height, x:x + width]
                 card_frame = Frame(image=card, width=width, height=height)
                 raw = self._parser.parse(card_frame, self._template)
@@ -99,8 +111,10 @@ class Collector:
                 if record.low_confidence:
                     self._queue.enqueue(record)
                 collected.append(record)
+            if len(collected) >= self._max_cards:
+                break
             self._navigator.advance()
             if self._navigator.at_end():
                 break
-            self._sleep(random.randint(*self._jitter))
+            self._pause()
         return collected

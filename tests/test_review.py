@@ -62,3 +62,19 @@ def test_review_page_lists_pending_and_edits():
     assert resp.status_code == 302
     assert q.pending()[0].defender == "王五"
     assert q.pending()[0].generals == ["甲", "乙"]
+
+
+def test_finish_event_set_and_wait():
+    queue = MemoryReviewQueue()
+    assert queue.wait_finished(0) is False
+    queue.finish()
+    assert queue.wait_finished(0) is True
+
+
+def test_finish_route_sets_event():
+    from client.review import create_app
+
+    queue = MemoryReviewQueue()
+    resp = create_app(queue).test_client().post("/finish")
+    assert resp.status_code == 200
+    assert queue.wait_finished(0) is True
