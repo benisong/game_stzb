@@ -59,6 +59,12 @@ class FakeDictionary:
     def correct(self, text: str) -> str:
         return self.corrections.get(text, text)
 
+    def correct_general(self, text: str) -> str:
+        return self.corrections.get(text, text)
+
+    def correct_skill(self, text: str) -> str:
+        return self.corrections.get(text, text)
+
 
 class FakeStore:
     def __init__(self) -> None:
