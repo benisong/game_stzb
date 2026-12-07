@@ -75,9 +75,11 @@ C:\Users\beni3\claude\shuaitu-intel\
 - Create: `C:\Users\beni3\claude\shuaitu-intel\client\interfaces.py`
 - Create: `C:\Users\beni3\claude\shuaitu-intel\client\config.py`
 - Create: `C:\Users\beni3\claude\shuaitu-intel\config\app.example.yaml`
+- Create: `C:\Users\beni3\claude\shuaitu-intel\.gitignore`
 - Create: `C:\Users\beni3\claude\shuaitu-intel\tests\conftest.py`
 - Create: `C:\Users\beni3\claude\shuaitu-intel\tests\fakes.py`
 - Test: `C:\Users\beni3\claude\shuaitu-intel\tests\test_models.py`
+- Test: `C:\Users\beni3\claude\shuaitu-intel\tests\test_config.py`
 
 - [ ] **Step 1: 写失败测试 `tests/test_models.py`**
 
@@ -125,6 +127,10 @@ Expected: FAIL，`ModuleNotFoundError: No module named 'client.models'`
 - [ ] **Step 3: 写 `pyproject.toml`**
 
 ```toml
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "shuaitu-intel-client"
 version = "0.1.0"
@@ -132,7 +138,7 @@ requires-python = ">=3.11"
 dependencies = [
     "opencv-python>=4.9",
     "numpy>=1.26",
-    "paddleocr>=2.7",
+    "paddleocr>=2.7,<3",
     "flask>=3.0",
     "requests>=2.31",
     "pyyaml>=6.0",
@@ -143,6 +149,9 @@ dev = ["pytest>=8.0"]
 
 [project.scripts]
 shuaitu-collect = "client.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["client*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
@@ -171,6 +180,10 @@ class TemplateError(CollectorError):
 
 class UploadError(CollectorError):
     """上传失败。"""
+
+
+class DictionaryError(CollectorError):
+    """词典同步或解析失败。"""
 ```
 
 - [ ] **Step 6: 写 `client/models.py`**
@@ -184,7 +197,7 @@ from typing import Any
 import numpy as np
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Frame:
     image: np.ndarray
     width: int
@@ -203,7 +216,7 @@ class MatchResult:
     confidence: float
 
 
-@dataclass
+@dataclass(eq=False)
 class RawRecord:
     board: str
     fields: dict[str, TextResult]
@@ -267,7 +280,7 @@ class Knowledge:
 ```python
 from __future__ import annotations
 
-from typing import Callable, Protocol
+from typing import TYPE_CHECKING, Callable, Protocol
 
 import numpy as np
 
@@ -280,6 +293,9 @@ from client.models import (
     TextResult,
 )
 
+if TYPE_CHECKING:
+    from client.templates import BoardTemplate, EndMarker
+
 
 class CaptureSource(Protocol):
     def screenshot(self) -> Frame: ...
@@ -288,13 +304,18 @@ class CaptureSource(Protocol):
 
 
 class Navigator(Protocol):
+    def set_template(self, template: "BoardTemplate") -> None: ...
     def open_board(self, board: str) -> None: ...
     def advance(self) -> None: ...
     def at_end(self) -> bool: ...
 
 
+class EndDetector(Protocol):
+    def is_end(self, frame: Frame, marker: "EndMarker") -> bool: ...
+
+
 class TemplateParser(Protocol):
-    def parse(self, frame: Frame, template: "Template") -> RawRecord: ...
+    def parse(self, frame: Frame, template: "BoardTemplate") -> RawRecord: ...
 
 
 class OcrEngine(Protocol):
@@ -310,6 +331,8 @@ class IconMatcher(Protocol):
 class DictionaryRepository(Protocol):
     def sync(self, version: int | None) -> Knowledge: ...
     def correct(self, text: str) -> str: ...
+    def correct_general(self, text: str) -> str: ...
+    def correct_skill(self, text: str) -> str: ...
 
 
 class ConfidenceScorer(Protocol):
@@ -328,39 +351,22 @@ class Signer(Protocol):
 
 
 class Uploader(Protocol):
-    def upload(self, batch_id: str, records: list[Record], signer: Signer) -> None: ...
+    def upload(self, batch_id: str, records: list[Record]) -> None: ...
 
 
 class ReviewQueue(Protocol):
     def enqueue(self, record: Record) -> None: ...
     def pending(self) -> list[Record]: ...
+    def items(self) -> list[tuple[int, Record]]: ...
     def replace(self, index: int, record: Record) -> None: ...
     def remove(self, index: int) -> None: ...
+    def merge(self, records: list[Record]) -> list[Record]: ...
 
 
 Reviewer = Callable[[list[Record]], list[Record]]
-
-
-class Template(Protocol):
-    board: str
-    fields: dict[str, tuple[float, float, float, float]]
-    icon_regions: dict[str, tuple[float, float, float, float]]
-    end_marker: "EndMarker"
-    scroll: "ScrollSpec"
-
-
-class EndMarker(Protocol):
-    region: tuple[float, float, float, float]
-    template: str
-    threshold: float
-
-
-class ScrollSpec(Protocol):
-    x: float
-    y1: float
-    y2: float
-    duration_ms: int
 ```
+
+> 模板的原型（`BoardTemplate`/`EndMarker`/`ScrollSpec`）由 Task 4 的 `client.templates` 提供，此处不重复定义，`TemplateParser` 以字符串前向引用它们。
 
 - [ ] **Step 8: 写 `config/app.example.yaml`**
 
@@ -370,8 +376,8 @@ knowledge_url: "https://example.com/api/knowledge"
 upload_url: "https://example.com/api/batch"
 upload_key: "CHANGE_ME"
 hmac_secret: "CHANGE_ME"
-boards_dir: "config/boards"
-store_path: "data/local.db"
+boards_dir: "boards"
+store_path: "../data/local.db"
 review_port: 8765
 confidence_threshold: 0.75
 review_timeout_seconds: 1800
@@ -405,22 +411,45 @@ class Config:
     max_cards_per_board: int = 300
     jitter_ms: tuple[int, int] = (80, 260)
 
+    _REQUIRED = (
+        "adb_serial", "knowledge_url", "upload_url", "upload_key",
+        "hmac_secret", "boards_dir", "store_path",
+    )
+
     @classmethod
     def load(cls, path: Path) -> "Config":
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("配置根必须是映射")
+        missing = [k for k in cls._REQUIRED if k not in data]
+        if missing:
+            raise ValueError(f"配置缺少字段: {', '.join(missing)}")
+        jitter = data.get("jitter_ms", (80, 260))
+        if (
+            not isinstance(jitter, (list, tuple))
+            or len(jitter) != 2
+            or not all(isinstance(v, int) for v in jitter)
+        ):
+            raise ValueError("jitter_ms 必须是两个整数")
+        base = path.parent
+
+        def resolve(value: str) -> Path:
+            p = Path(value)
+            return p if p.is_absolute() else base / p
+
         return cls(
             adb_serial=data["adb_serial"],
             knowledge_url=data["knowledge_url"],
             upload_url=data["upload_url"],
             upload_key=data["upload_key"],
             hmac_secret=data["hmac_secret"],
-            boards_dir=Path(data["boards_dir"]),
-            store_path=Path(data["store_path"]),
+            boards_dir=resolve(data["boards_dir"]),
+            store_path=resolve(data["store_path"]),
             review_port=int(data.get("review_port", 8765)),
             confidence_threshold=float(data.get("confidence_threshold", 0.75)),
             review_timeout_seconds=int(data.get("review_timeout_seconds", 1800)),
             max_cards_per_board=int(data.get("max_cards_per_board", 300)),
-            jitter_ms=tuple(data.get("jitter_ms", (80, 260))),
+            jitter_ms=(jitter[0], jitter[1]),
         )
 ```
 
@@ -497,6 +526,12 @@ class FakeDictionary:
     def correct(self, text: str) -> str:
         return self.corrections.get(text, text)
 
+    def correct_general(self, text: str) -> str:
+        return self.corrections.get(text, text)
+
+    def correct_skill(self, text: str) -> str:
+        return self.corrections.get(text, text)
+
 
 class FakeStore:
     def __init__(self) -> None:
@@ -527,7 +562,7 @@ class FakeUploader:
     def __init__(self) -> None:
         self.sent: list[str] = []
 
-    def upload(self, batch_id: str, records: list[Record], signer) -> None:
+    def upload(self, batch_id: str, records: list[Record]) -> None:
         self.sent.append(batch_id)
 
 
@@ -539,17 +574,76 @@ class FakeParser:
         return self.records.pop(0)
 ```
 
+- [ ] **Step 11b: 写 `.gitignore`**
+
+```gitignore
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.egg-info/
+data/
+```
+
+- [ ] **Step 11c: 写 `tests/test_config.py`**
+
+```python
+from pathlib import Path
+
+import pytest
+
+from client.config import Config
+
+_GOOD = """
+adb_serial: "127.0.0.1:16384"
+knowledge_url: "https://x/k"
+upload_url: "https://x/u"
+upload_key: "k"
+hmac_secret: "s"
+boards_dir: "../config/boards"
+store_path: "../data/local.db"
+"""
+
+
+def test_load_resolves_paths_relative_to_config(tmp_path: Path):
+    p = tmp_path / "app.yaml"
+    p.write_text(_GOOD, encoding="utf-8")
+    cfg = Config.load(p)
+    assert cfg.boards_dir == tmp_path.parent / "config/boards"
+    assert cfg.jitter_ms == (80, 260)
+
+
+def test_load_validates_jitter(tmp_path: Path):
+    p = tmp_path / "app.yaml"
+    p.write_text(_GOOD + "\njitter_ms: [1]\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        Config.load(p)
+
+
+def test_load_reports_missing_keys(tmp_path: Path):
+    p = tmp_path / "app.yaml"
+    p.write_text("adb_serial: x\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="缺少字段"):
+        Config.load(p)
+```
+
 - [ ] **Step 12: 运行测试确认通过**
 
-Run: `pytest tests/test_models.py -v`
-Expected: PASS（3 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_models.py tests/test_config.py -v`
+Expected: PASS（6 passed）
 
 - [ ] **Step 13: 提交**
 
 ```bash
-git add pyproject.toml config/app.example.yaml client tests
-git commit -m "feat: 客户端骨架、数据模型与接口"
+git -C "C:\Users\beni3\claude\shuaitu-intel" rm -r --cached client/__pycache__ tests/__pycache__ 2>$null
+git -C "C:\Users\beni3\claude\shuaitu-intel" add .gitignore pyproject.toml config/app.example.yaml client tests
+git -C "C:\Users\beni3\claude\shuaitu-intel" commit -m "feat: 客户端骨架、数据模型、接口与配置"
 ```
+
+- [ ] **Step 14: 验证可安装**
+
+Run: `.venv\Scripts\python.exe -m pip install -e . --no-deps -q`
+Expected: 成功（无 "Multiple top-level packages" 错误）
 
 ---
 
@@ -799,6 +893,9 @@ from pathlib import Path
 
 import numpy as np
 
+import pytest
+
+from client.errors import TemplateError
 from client.models import Frame, TextResult, MatchResult
 from client.templates import BoardTemplate, load_template
 from client.parsers.attack import AttackParser
@@ -815,7 +912,11 @@ class RecordingOcr:
 
 
 class FixedIcon:
+    def __init__(self) -> None:
+        self.last_candidates = None
+
     def match(self, image, candidates):
+        self.last_candidates = candidates
         return MatchResult(label="骑", confidence=0.95)
 
 
@@ -852,7 +953,7 @@ def _template(tmp_path: Path) -> BoardTemplate:
 def test_parse_collects_fields_and_icons(tmp_path):
     template = _template(tmp_path)
     frame = Frame(image=np.zeros((720, 1280, 3), dtype=np.uint8), width=1280, height=720)
-    parser = AttackParser(_template2 := load_template(tmp_path / "attack.json"), RecordingOcr(), FixedIcon())
+    parser = AttackParser(template, RecordingOcr(), FixedIcon())
     raw = parser.parse(frame, template)
     assert raw.board == "attack"
     assert raw.fields["attacker"].text == "t1"
@@ -867,6 +968,48 @@ def test_parser_crops_field_regions(tmp_path):
     parser = AttackParser(template, ocr, FixedIcon())
     parser.parse(frame, template)
     assert ocr.calls == 12
+
+
+def test_icons_none_yields_empty_labels(tmp_path):
+    template = _template(tmp_path)
+    frame = Frame(image=np.zeros((100, 100, 3), dtype=np.uint8), width=100, height=100)
+    parser = AttackParser(template, RecordingOcr(), None)
+    raw = parser.parse(frame, template)
+    assert raw.icons["troop_1"].label == ""
+
+
+def test_icon_candidates_forwarded(tmp_path):
+    template = _template(tmp_path)
+    frame = Frame(image=np.zeros((100, 100, 3), dtype=np.uint8), width=100, height=100)
+    icon = FixedIcon()
+    candidates = [("骑", np.zeros((5, 5, 3), dtype=np.uint8))]
+    parser = AttackParser(template, RecordingOcr(), icon, icon_candidates=candidates)
+    parser.parse(frame, template)
+    assert icon.last_candidates is candidates
+
+
+def test_load_template_missing_key_raises_template_error(tmp_path):
+    p = tmp_path / "bad.json"
+    p.write_text('{"board": "attack"}', encoding="utf-8")
+    with pytest.raises(TemplateError):
+        load_template(p)
+
+
+def test_load_template_bad_json_raises_template_error(tmp_path):
+    p = tmp_path / "bad.json"
+    p.write_text("{not json", encoding="utf-8")
+    with pytest.raises(TemplateError):
+        load_template(p)
+
+
+def test_load_template_invalid_region_raises(tmp_path):
+    _template(tmp_path)
+    data = json.loads((tmp_path / "attack.json").read_text("utf-8"))
+    data["fields"]["attacker"] = [1.5, 0.1, 0.2, 0.05]
+    p = tmp_path / "bad.json"
+    p.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(TemplateError):
+        load_template(p)
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -915,12 +1058,17 @@ class BoardTemplate:
 def _region(value: list[float]) -> Region:
     if len(value) != 4:
         raise TemplateError("区域必须为 [x,y,w,h]")
-    return (float(value[0]), float(value[1]), float(value[2]), float(value[3]))
+    x, y, w, h = (float(v) for v in value)
+    if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0 and 0.0 < w <= 1.0 and 0.0 < h <= 1.0):
+        raise TemplateError("区域必须落在 [0,1] 且宽高为正")
+    return (x, y, w, h)
 
 
 def load_template(path: Path) -> BoardTemplate:
-    data = json.loads(path.read_text(encoding="utf-8"))
     try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise TemplateError("模板根必须是对象")
         end = data["end_marker"]
         scroll = data["scroll"]
         return BoardTemplate(
@@ -939,8 +1087,10 @@ def load_template(path: Path) -> BoardTemplate:
                 duration_ms=int(scroll["duration_ms"]),
             ),
         )
-    except KeyError as exc:
-        raise TemplateError(f"模板缺少字段: {exc}") from exc
+    except TemplateError:
+        raise
+    except (KeyError, TypeError, ValueError, AttributeError, OSError) as exc:
+        raise TemplateError(f"模板格式错误: {exc}") from exc
 ```
 
 - [ ] **Step 4: 写 `client/parsers/__init__.py`（空文件）**
@@ -964,18 +1114,23 @@ class BaseParser:
     board = "base"
 
     def __init__(
-        self, template: BoardTemplate, ocr: OcrEngine, icons: IconMatcher | None
+        self,
+        template: BoardTemplate,
+        ocr: OcrEngine,
+        icons: IconMatcher | None,
+        icon_candidates: list[tuple[str, np.ndarray]] | None = None,
     ) -> None:
         self.template = template
         self.ocr = ocr
         self.icons = icons
+        self.icon_candidates = icon_candidates or []
 
     @staticmethod
     def crop(image: np.ndarray, region: Region) -> np.ndarray:
         h, w = image.shape[:2]
         x, y, rw, rh = region
-        x0 = int(x * w)
-        y0 = int(y * h)
+        x0 = max(0, int(x * w))
+        y0 = max(0, int(y * h))
         x1 = min(w, x0 + max(1, int(rw * w)))
         y1 = min(h, y0 + max(1, int(rh * h)))
         return image[y0:y1, x0:x1]
@@ -989,7 +1144,9 @@ class BaseParser:
             if self.icons is None:
                 icons[name] = MatchResult(label="", confidence=0.0)
             else:
-                icons[name] = self.icons.match(self.crop(frame.image, region), [])
+                icons[name] = self.icons.match(
+                    self.crop(frame.image, region), self.icon_candidates
+                )
         return RawRecord(
             board=template.board,
             fields=fields,
@@ -1045,8 +1202,8 @@ class AttackParser(BaseParser):
 
 - [ ] **Step 8: 运行确认通过**
 
-Run: `pytest tests/test_parser.py -v`
-Expected: PASS（2 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_parser.py -v`
+Expected: PASS（7 passed）
 
 - [ ] **Step 9: 提交**
 
@@ -1093,6 +1250,29 @@ def test_joins_lines_and_averages_confidence():
     res = engine.recognize(np.zeros((10, 10, 3), dtype=np.uint8))
     assert res.text == "张三李四"
     assert abs(res.confidence - 0.7) < 1e-6
+
+
+def test_none_result_returns_zero_confidence():
+    engine = PaddleOcrEngine(backend=FakePaddle(None))
+    res = engine.recognize(np.zeros((10, 10, 3), dtype=np.uint8))
+    assert res.text == ""
+    assert res.confidence == 0.0
+
+
+def test_malformed_entries_are_skipped():
+    backend = FakePaddle([None, [None], [[None, "bad"], [None, ("ok", 0.5)]]])
+    engine = PaddleOcrEngine(backend=backend)
+    res = engine.recognize(np.zeros((10, 10, 3), dtype=np.uint8))
+    assert res.text == "ok"
+    assert res.confidence == 0.5
+
+
+def test_image_reaches_backend():
+    image = np.zeros((10, 10, 3), dtype=np.uint8)
+    backend = FakePaddle([])
+    engine = PaddleOcrEngine(backend=backend)
+    engine.recognize(image)
+    assert backend.seen is image
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -1121,13 +1301,25 @@ class PaddleOcrEngine:
         self._backend = backend
 
     def recognize(self, image: np.ndarray) -> TextResult:
+        """识别单个字段区域。
+
+        约定：字段区域通常单行；若出现多行，直接拼接（不加分隔符）。
+        后端返回结构异常的行/项会被跳过，不影响其余识别结果。
+        """
         result = self._backend.ocr(image, cls=True) or []
         texts: list[str] = []
         confidences: list[float] = []
         for line in result:
+            if not line:
+                continue
             for item in line:
-                text, conf = item[1]
-                texts.append(text)
+                if not item or len(item) < 2:
+                    continue
+                value = item[1]
+                if not isinstance(value, (list, tuple)) or len(value) < 2:
+                    continue
+                text, conf = value
+                texts.append(str(text))
                 confidences.append(float(conf))
         if not texts:
             return TextResult(text="", confidence=0.0)
@@ -1139,8 +1331,8 @@ class PaddleOcrEngine:
 
 - [ ] **Step 4: 运行确认通过**
 
-Run: `pytest tests/test_ocr.py -v`
-Expected: PASS（2 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_ocr.py -v`
+Expected: PASS（5 passed）
 
 - [ ] **Step 5: 提交**
 
@@ -1183,6 +1375,48 @@ def test_no_candidates_returns_empty():
     res = matcher.match(_patch(10), [])
     assert res.label == ""
     assert res.confidence == 0.0
+
+
+def test_picks_structurally_closest_independent_of_order():
+    target = _patch(200)
+    other = np.zeros((40, 40, 3), dtype=np.uint8)
+    other[2:8, 2:8] = 200
+    matcher = OpenCvIconMatcher()
+    res = matcher.match(target, [("弓", other), ("骑", target.copy())])
+    assert res.label == "骑"
+
+
+def test_grayscale_candidate_is_accepted():
+    target = _patch(200)
+    gray = np.zeros((40, 40), dtype=np.uint8)
+    gray[10:30, 10:30] = 200
+    matcher = OpenCvIconMatcher()
+    res = matcher.match(target, [("骑", gray)])
+    assert res.label == "骑"
+
+
+def test_oversized_template_is_resized():
+    target = _patch(200)
+    big = np.zeros((200, 200, 3), dtype=np.uint8)
+    big[50:150, 50:150] = 200
+    matcher = OpenCvIconMatcher()
+    res = matcher.match(target, [("骑", big)])
+    assert res.label == "骑"
+
+
+def test_below_min_confidence_returns_empty():
+    target = _patch(200)
+    matcher = OpenCvIconMatcher(min_confidence=1.01)
+    res = matcher.match(target, [("骑", target.copy())])
+    assert res.label == ""
+    assert res.confidence == 0.0
+
+
+def test_empty_image_returns_empty():
+    matcher = OpenCvIconMatcher()
+    res = matcher.match(np.zeros((0, 0, 3), dtype=np.uint8), [("骑", _patch(200))])
+    assert res.label == ""
+    assert res.confidence == 0.0
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -1202,31 +1436,55 @@ from client.models import MatchResult
 
 
 class OpenCvIconMatcher:
-    def __init__(self, method: int = cv2.TM_CCOEFF_NORMED) -> None:
+    def __init__(
+        self, method: int = cv2.TM_CCOEFF_NORMED, min_confidence: float = 0.5
+    ) -> None:
         self._method = method
+        self._min_confidence = min_confidence
+
+    @staticmethod
+    def _gray(image: np.ndarray) -> np.ndarray:
+        if image.ndim == 2:
+            return image
+        if image.shape[2] == 4:
+            return cv2.cvtColor(image, cv2.COLOR_BGRA2GRAY)
+        return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
     def match(
         self, image: np.ndarray, candidates: list[tuple[str, np.ndarray]]
     ) -> MatchResult:
+        if image is None or image.size == 0:
+            return MatchResult(label="", confidence=0.0)
+        target = self._gray(image)
+        ih, iw = target.shape[:2]
         best_label = ""
         best_score = 0.0
         for label, templ in candidates:
             if templ is None or templ.size == 0:
                 continue
-            if templ.shape[0] > image.shape[0] or templ.shape[1] > image.shape[1]:
-                templ = cv2.resize(templ, (image.shape[1], image.shape[0]))
-            result = cv2.matchTemplate(image, templ, self._method)
+            tpl = self._gray(templ)
+            th, tw = tpl.shape[:2]
+            if th > ih or tw > iw:
+                scale = min(ih / th, iw / tw)
+                tpl = cv2.resize(
+                    tpl, (max(1, int(tw * scale)), max(1, int(th * scale)))
+                )
+            result = cv2.matchTemplate(target, tpl, self._method)
             score = float(result.max())
+            if score != score:
+                continue
             if score > best_score:
                 best_label = label
                 best_score = score
-        return MatchResult(label=best_label, confidence=max(0.0, best_score))
+        if best_score < self._min_confidence:
+            return MatchResult(label="", confidence=0.0)
+        return MatchResult(label=best_label, confidence=best_score)
 ```
 
 - [ ] **Step 4: 运行确认通过**
 
-Run: `pytest tests/test_icons.py -v`
-Expected: PASS（2 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_icons.py -v`
+Expected: PASS（7 passed）
 
 - [ ] **Step 5: 提交**
 
@@ -1246,7 +1504,11 @@ git commit -m "feat: OpenCV 图标模板匹配"
 - [ ] **Step 1: 写失败测试 `tests/test_dictionary.py`**
 
 ```python
+import pytest
+import requests
+
 from client.dictionary import HttpDictionary, fuzzy_correct
+from client.errors import DictionaryError
 from client.models import Knowledge, KnowledgeEntry
 
 
@@ -1276,10 +1538,10 @@ class FakeResponse:
 class FakeSession:
     def __init__(self, payload):
         self.payload = payload
-        self.urls = []
+        self.calls = []
 
     def get(self, url, params=None, timeout=None):
-        self.urls.append(url)
+        self.calls.append((url, params))
         return FakeResponse(self.payload)
 
 
@@ -1295,6 +1557,84 @@ def test_http_dictionary_sync_parses_knowledge():
     assert knowledge.version == 3
     assert knowledge.generals[0].name == "张三"
     assert repo.correct("张二") == "张三"
+
+
+def test_extra_server_fields_are_ignored():
+    payload = {
+        "version": 1,
+        "generals": [{"name": "张三", "id": 9, "created_at": "x"}],
+        "skills": [],
+    }
+    repo = HttpDictionary("https://x", session=FakeSession(payload))
+    repo.sync(None)
+    assert repo.correct_general("张三") == "张三"
+
+
+def test_alias_maps_back_to_canonical_name():
+    payload = {
+        "version": 1,
+        "generals": [{"name": "张三", "alias": "三哥", "troop_type": "骑"}],
+        "skills": [],
+    }
+    repo = HttpDictionary("https://x", session=FakeSession(payload))
+    repo.sync(None)
+    assert repo.correct_general("三哥") == "张三"
+    assert repo.correct("三哥") == "张三"
+
+
+def test_version_param_forwarded_even_when_zero():
+    session = FakeSession({"version": 0, "generals": [], "skills": []})
+    repo = HttpDictionary("https://x", session=session)
+    repo.sync(0)
+    assert session.calls[0][1] == {"version": 0}
+
+
+def test_skill_correction_uses_skill_names():
+    payload = {
+        "version": 1,
+        "generals": [],
+        "skills": [{"name": "战法1", "alias": ""}],
+    }
+    repo = HttpDictionary("https://x", session=FakeSession(payload))
+    repo.sync(None)
+    assert repo.correct_skill("战法1") == "战法1"
+
+
+class BoomSession:
+    def get(self, url, params=None, timeout=None):
+        raise requests.RequestException("down")
+
+
+class BadJsonResponse:
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        raise ValueError("bad json")
+
+
+class BadJsonSession:
+    def get(self, url, params=None, timeout=None):
+        return BadJsonResponse()
+
+
+def test_http_error_wrapped_as_dictionary_error():
+    repo = HttpDictionary("https://x", session=BoomSession())
+    with pytest.raises(DictionaryError):
+        repo.sync(None)
+
+
+def test_bad_json_wrapped_as_dictionary_error():
+    repo = HttpDictionary("https://x", session=BadJsonSession())
+    with pytest.raises(DictionaryError):
+        repo.sync(None)
+
+
+def test_entry_without_name_raises_dictionary_error():
+    payload = {"version": 1, "generals": [{"alias": "x"}], "skills": []}
+    repo = HttpDictionary("https://x", session=FakeSession(payload))
+    with pytest.raises(DictionaryError):
+        repo.sync(None)
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -1312,54 +1652,116 @@ from typing import Any
 
 import requests
 
+from client.errors import DictionaryError
 from client.models import Knowledge, KnowledgeEntry
 
 
-def fuzzy_correct(text: str, candidates: list[str], threshold: float = 0.6) -> str:
+def fuzzy_correct(text: str, candidates: list[str], threshold: float = 0.5) -> str:
     if not text or not candidates:
         return text
     if text in candidates:
         return text
-    best = max(candidates, key=lambda c: SequenceMatcher(None, text, c).ratio())
-    score = SequenceMatcher(None, text, best).ratio()
-    return best if score >= threshold else text
+    best = ""
+    best_score = 0.0
+    for candidate in candidates:
+        score = SequenceMatcher(None, text, candidate).ratio()
+        if score > best_score:
+            best = candidate
+            best_score = score
+    return best if best_score >= threshold else text
+
+
+def _parse_entry(raw: Any) -> KnowledgeEntry:
+    if not isinstance(raw, dict) or not raw.get("name"):
+        raise DictionaryError("词条缺少 name")
+    return KnowledgeEntry(
+        name=str(raw["name"]),
+        alias=str(raw.get("alias") or ""),
+        troop_type=str(raw.get("troop_type") or ""),
+        icon_hash=str(raw.get("icon_hash") or ""),
+    )
+
+
+def _canonical_maps(
+    entries: list[KnowledgeEntry],
+) -> tuple[list[str], dict[str, str]]:
+    canonicals: list[str] = []
+    aliases: dict[str, str] = {}
+    for entry in entries:
+        if entry.name not in canonicals:
+            canonicals.append(entry.name)
+        aliases[entry.name] = entry.name
+        alias = entry.alias.strip()
+        if alias and alias not in canonicals:
+            aliases.setdefault(alias, entry.name)
+    return canonicals, aliases
 
 
 class HttpDictionary:
     def __init__(self, url: str, session: Any | None = None) -> None:
         self._url = url
         self._session = session or requests.Session()
-        self._generals: list[str] = []
-        self._skills: list[str] = []
+        self._general_names: list[str] = []
+        self._general_alias: dict[str, str] = {}
+        self._skill_names: list[str] = []
+        self._skill_alias: dict[str, str] = {}
+        self._all_names: list[str] = []
+        self._all_alias: dict[str, str] = {}
         self._version = 0
 
     def sync(self, version: int | None) -> Knowledge:
-        params = {"version": version} if version else {}
-        resp = self._session.get(self._url, params=params, timeout=30)
-        resp.raise_for_status()
-        data = resp.json()
-        knowledge = Knowledge(
-            version=int(data.get("version", 0)),
-            generals=[KnowledgeEntry(**g) for g in data.get("generals", [])],
-            skills=[KnowledgeEntry(**s) for s in data.get("skills", [])],
-        )
-        self._generals = [g.name for g in knowledge.generals] + [
-            g.alias for g in knowledge.generals if g.alias
+        params = {"version": version} if version is not None else {}
+        try:
+            resp = self._session.get(self._url, params=params, timeout=30)
+            resp.raise_for_status()
+            data = resp.json()
+        except (requests.RequestException, ValueError) as exc:
+            raise DictionaryError(f"词典同步失败: {exc}") from exc
+        if not isinstance(data, dict):
+            raise DictionaryError("词典响应必须是对象")
+        try:
+            knowledge = Knowledge(
+                version=int(data.get("version") or 0),
+                generals=[_parse_entry(g) for g in (data.get("generals") or [])],
+                skills=[_parse_entry(s) for s in (data.get("skills") or [])],
+            )
+        except DictionaryError:
+            raise
+        except (TypeError, ValueError) as exc:
+            raise DictionaryError(f"词典解析失败: {exc}") from exc
+        self._general_names, self._general_alias = _canonical_maps(knowledge.generals)
+        self._skill_names, self._skill_alias = _canonical_maps(knowledge.skills)
+        self._all_names = self._general_names + [
+            n for n in self._skill_names if n not in self._general_names
         ]
-        self._skills = [s.name for s in knowledge.skills] + [
-            s.alias for s in knowledge.skills if s.alias
-        ]
+        self._all_alias = {**self._skill_alias, **self._general_alias}
         self._version = knowledge.version
         return knowledge
 
+    @staticmethod
+    def _resolve(
+        text: str, canonicals: list[str], aliases: dict[str, str]
+    ) -> str:
+        if not text:
+            return text
+        if text in aliases:
+            return aliases[text]
+        return fuzzy_correct(text, canonicals)
+
+    def correct_general(self, text: str) -> str:
+        return self._resolve(text, self._general_names, self._general_alias)
+
+    def correct_skill(self, text: str) -> str:
+        return self._resolve(text, self._skill_names, self._skill_alias)
+
     def correct(self, text: str) -> str:
-        return fuzzy_correct(text, self._generals + self._skills)
+        return self._resolve(text, self._all_names, self._all_alias)
 ```
 
 - [ ] **Step 4: 运行确认通过**
 
-Run: `pytest tests/test_dictionary.py -v`
-Expected: PASS（4 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_dictionary.py -v`
+Expected: PASS（11 passed）
 
 - [ ] **Step 5: 提交**
 
@@ -1403,6 +1805,11 @@ def test_empty_fields_lower_score():
 
 def test_complete_record_is_one():
     assert FieldConfidenceScorer().score(_record()) == 1.0
+
+
+def test_partial_list_lowers_score():
+    partial = _record(generals=["甲", "", ""])
+    assert FieldConfidenceScorer().score(partial) < 1.0
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -1430,7 +1837,7 @@ class FieldConfidenceScorer:
         for key in self._KEYS:
             value = getattr(record, key)
             if isinstance(value, list):
-                if any(v for v in value):
+                if value and all(v for v in value):
                     filled += 1
             elif value:
                 filled += 1
@@ -1439,8 +1846,8 @@ class FieldConfidenceScorer:
 
 - [ ] **Step 4: 运行确认通过**
 
-Run: `pytest tests/test_confidence.py -v`
-Expected: PASS（2 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_confidence.py -v`
+Expected: PASS（3 passed）
 
 - [ ] **Step 5: 提交**
 
@@ -1495,6 +1902,43 @@ def test_mark_uploaded_removes_from_pending(tmp_path: Path):
     assert batch_id in store.pending_batches()
     store.mark_uploaded(batch_id)
     assert batch_id not in store.pending_batches()
+
+
+def test_pending_batches_persist_across_reopen(tmp_path: Path):
+    db = tmp_path / "local.db"
+    store = SqliteLocalStore(db)
+    batch_id = store.save_batch([_record()])
+    store.close()
+    reopened = SqliteLocalStore(db)
+    assert batch_id in reopened.pending_batches()
+    reopened.close()
+
+
+def test_context_manager_closes_store(tmp_path: Path):
+    db = tmp_path / "local.db"
+    with SqliteLocalStore(db) as store:
+        batch_id = store.save_batch([_record()])
+    with SqliteLocalStore(db) as reopened:
+        assert batch_id in reopened.pending_batches()
+
+
+def test_saved_record_has_signature_and_roundtrips(tmp_path: Path):
+    store = SqliteLocalStore(tmp_path / "local.db")
+    record = _record()
+    batch_id = store.save_batch([record])
+    assert record.signature
+    loaded = store.load_batch(batch_id)[0]
+    assert loaded.signature == record.signature
+    assert loaded.defender == record.defender
+    store.close()
+
+
+def test_pending_batches_fifo(tmp_path: Path):
+    store = SqliteLocalStore(tmp_path / "local.db")
+    first = store.save_batch([_record()])
+    second = store.save_batch([_record(defender="王五")])
+    assert store.pending_batches() == [first, second]
+    store.close()
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -1511,25 +1955,19 @@ import hashlib
 import json
 import sqlite3
 import uuid
-from dataclasses import asdict
+from dataclasses import fields
 from pathlib import Path
 
 from client.models import Record
 
+_META_FIELDS = ("confidence", "low_confidence", "signature")
+
 
 def record_signature(record: Record) -> str:
     payload = {
-        "board": record.board,
-        "attacker": record.attacker,
-        "defender": record.defender,
-        "alliance": record.alliance,
-        "coord": record.coord,
-        "generals": record.generals,
-        "troop_types": record.troop_types,
-        "skills": record.skills,
-        "occurred_at": record.occurred_at,
-        "result": record.result,
-        "casualties": record.casualties,
+        field.name: getattr(record, field.name)
+        for field in fields(Record)
+        if field.name not in _META_FIELDS
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -1551,19 +1989,25 @@ class SqliteLocalStore:
 
     def save_batch(self, records: list[Record]) -> str:
         batch_id = uuid.uuid4().hex
-        for record in records:
-            signature = record_signature(record)
-            record.signature = signature
-            self._conn.execute(
-                "INSERT OR IGNORE INTO records (batch_id, signature, payload) VALUES (?,?,?)",
-                (batch_id, signature, json.dumps(record.to_dict(), ensure_ascii=False)),
-            )
-        self._conn.commit()
+        with self._conn:
+            for record in records:
+                signature = record_signature(record)
+                record.signature = signature
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO records "
+                    "(batch_id, signature, payload) VALUES (?,?,?)",
+                    (
+                        batch_id,
+                        signature,
+                        json.dumps(record.to_dict(), ensure_ascii=False),
+                    ),
+                )
         return batch_id
 
     def pending_batches(self) -> list[str]:
         rows = self._conn.execute(
-            "SELECT DISTINCT batch_id FROM records WHERE uploaded = 0"
+            "SELECT batch_id FROM records WHERE uploaded = 0 "
+            "GROUP BY batch_id ORDER BY MIN(rowid)"
         ).fetchall()
         return [r[0] for r in rows]
 
@@ -1582,12 +2026,21 @@ class SqliteLocalStore:
             "UPDATE records SET uploaded = 1 WHERE batch_id = ?", (batch_id,)
         )
         self._conn.commit()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> "SqliteLocalStore":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 ```
 
 - [ ] **Step 4: 运行确认通过**
 
-Run: `pytest tests/test_store.py -v`
-Expected: PASS（4 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_store.py -v`
+Expected: PASS（8 passed）
 
 - [ ] **Step 5: 提交**
 
@@ -1607,6 +2060,8 @@ git commit -m "feat: SQLite 本地存储与批内去重"
 - [ ] **Step 1: 写失败测试 `tests/test_review.py`**
 
 ```python
+import copy
+
 from client.models import Record
 from client.review import MemoryReviewQueue, create_app
 
@@ -1629,6 +2084,35 @@ def test_queue_enqueue_pending_replace_remove():
     assert q.pending() == []
 
 
+def test_merge_applies_edits_and_drops():
+    q = MemoryReviewQueue()
+    first = _record("李四")
+    second = _record("王五")
+    q.enqueue(first)
+    q.enqueue(second)
+    q.replace(0, _record("赵六"))
+    q.remove(1)
+    merged = q.merge([first, second])
+    assert len(merged) == 1
+    assert merged[0].defender == "赵六"
+
+
+def test_merge_works_with_copied_records():
+    q = MemoryReviewQueue()
+    first = _record("李四")
+    q.enqueue(first)
+    q.replace(0, _record("赵六"))
+    merged = q.merge([copy.deepcopy(first)])
+    assert merged[0].defender == "赵六"
+
+
+def test_out_of_range_drop_is_noop():
+    q = MemoryReviewQueue()
+    q.enqueue(_record())
+    q.remove(99)
+    assert len(q.pending()) == 1
+
+
 def test_review_page_lists_pending_and_edits():
     q = MemoryReviewQueue()
     q.enqueue(_record())
@@ -1636,9 +2120,10 @@ def test_review_page_lists_pending_and_edits():
     client = app.test_client()
     page = client.get("/")
     assert "李四" in page.get_data(as_text=True)
-    resp = client.post("/edit/0", data={"defender": "王五"})
+    resp = client.post("/edit/0", data={"defender": "王五", "generals": "甲,乙"})
     assert resp.status_code == 302
     assert q.pending()[0].defender == "王五"
+    assert q.pending()[0].generals == ["甲", "乙"]
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -1651,16 +2136,17 @@ Expected: FAIL，`ModuleNotFoundError`
 ```python
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, dataclass, replace
 
 from flask import Flask, redirect, render_template_string, request
 
 from client.models import Record
 
-_FIELDS = (
+_SCALAR_FIELDS = (
     "attacker", "defender", "alliance", "coord",
     "occurred_at", "result", "casualties",
 )
+_LIST_FIELDS = ("generals", "troop_types", "skills")
 
 _PAGE = """
 <!doctype html>
@@ -1670,8 +2156,11 @@ _PAGE = """
 <form method="post" action="/edit/{{ i }}">
   <fieldset>
     <legend>#{{ i }} {{ r.board }} conf={{ '%.2f' % r.confidence }}</legend>
-    {% for f in fields %}
-      <label>{{ f }} <input name="{{ f }}" value="{{ r[f] if r[f] is string else r[f]|join(',') }}"></label>
+    {% for f in scalar_fields %}
+      <label>{{ f }} <input name="{{ f }}" value="{{ r[f] }}"></label>
+    {% endfor %}
+    {% for f in list_fields %}
+      <label>{{ f }} <input name="{{ f }}" value="{{ r[f]|join(',') }}"></label>
     {% endfor %}
     <button type="submit">保存</button>
   </fieldset>
@@ -1681,46 +2170,87 @@ _PAGE = """
 """
 
 
+@dataclass
+class _Entry:
+    original: Record
+    current: Record
+    dropped: bool = False
+
+
+def _record_key(record: Record) -> tuple:
+    return (
+        record.board, record.attacker, record.defender, record.alliance,
+        record.coord, tuple(record.generals), tuple(record.troop_types),
+        tuple(record.skills), record.occurred_at, record.result,
+        record.casualties,
+    )
+
+
 class MemoryReviewQueue:
     def __init__(self) -> None:
-        self._items: list[Record] = []
+        self._entries: list[_Entry] = []
 
     def enqueue(self, record: Record) -> None:
-        self._items.append(record)
+        self._entries.append(_Entry(original=record, current=record))
 
     def pending(self) -> list[Record]:
-        return list(self._items)
+        return [e.current for e in self._entries if not e.dropped]
+
+    def items(self) -> list[tuple[int, Record]]:
+        return [
+            (i, e.current)
+            for i, e in enumerate(self._entries)
+            if not e.dropped
+        ]
 
     def replace(self, index: int, record: Record) -> None:
-        self._items[index] = record
+        if 0 <= index < len(self._entries):
+            self._entries[index].current = record
 
     def remove(self, index: int) -> None:
-        self._items.pop(index)
+        if 0 <= index < len(self._entries):
+            self._entries[index].dropped = True
+
+    def merge(self, records: list[Record]) -> list[Record]:
+        by_original = {_record_key(e.original): e for e in self._entries}
+        merged: list[Record] = []
+        for record in records:
+            entry = by_original.get(_record_key(record))
+            if entry is None:
+                merged.append(record)
+            elif not entry.dropped:
+                merged.append(entry.current)
+        return merged
 
 
 def create_app(queue: MemoryReviewQueue) -> Flask:
-    from dataclasses import asdict
-
     app = Flask(__name__)
 
     @app.get("/")
     def index():
-        items = [(i, asdict(r)) for i, r in enumerate(queue.pending())]
-        return render_template_string(_PAGE, items=items, fields=_FIELDS)
+        items = [(i, asdict(record)) for i, record in queue.items()]
+        return render_template_string(
+            _PAGE,
+            items=items,
+            scalar_fields=_SCALAR_FIELDS,
+            list_fields=_LIST_FIELDS,
+        )
 
     @app.post("/edit/<int:index>")
     def edit(index: int):
-        record = queue.pending()[index]
+        base = next((r for i, r in queue.items() if i == index), None)
+        if base is None:
+            return redirect("/")
         changes = {}
-        for field in _FIELDS:
+        for field in _SCALAR_FIELDS:
             value = request.form.get(field)
             if value is not None:
                 changes[field] = value
-        for list_field in ("generals", "troop_types", "skills"):
-            raw = request.form.get(list_field)
+        for field in _LIST_FIELDS:
+            raw = request.form.get(field)
             if raw is not None:
-                changes[list_field] = [v for v in raw.split(",") if v]
-        queue.replace(index, replace(record, **changes))
+                changes[field] = [v.strip() for v in raw.split(",") if v.strip()]
+        queue.replace(index, replace(base, **changes))
         return redirect("/")
 
     @app.post("/drop/<int:index>")
@@ -1733,8 +2263,8 @@ def create_app(queue: MemoryReviewQueue) -> Flask:
 
 - [ ] **Step 4: 运行确认通过**
 
-Run: `pytest tests/test_review.py -v`
-Expected: PASS（2 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_review.py -v`
+Expected: PASS（5 passed）
 
 - [ ] **Step 5: 提交**
 
@@ -1758,6 +2288,10 @@ import hashlib
 import hmac
 import json
 
+import pytest
+import requests
+
+from client.errors import UploadError
 from client.models import Record
 from client.upload import HmacSigner, HttpUploader
 
@@ -1794,15 +2328,41 @@ def test_signer_matches_hmac():
 
 def test_upload_posts_batch_with_signature():
     session = FakeSession()
-    uploader = HttpUploader("https://x/api/batch", "key", session=session)
-    uploader.upload("b1", [_record()], HmacSigner("secret"))
+    uploader = HttpUploader(
+        "https://x/api/batch", "key", HmacSigner("secret"), session=session
+    )
+    uploader.upload("b1", [_record()])
     url, data, headers = session.posts[0]
     assert url == "https://x/api/batch"
     assert headers["X-Upload-Key"] == "key"
-    assert "X-Signature" in headers
+    assert headers["X-Signature"] == hmac.new(
+        b"secret", data, hashlib.sha256
+    ).hexdigest()
     body = json.loads(data)
     assert body["batch_id"] == "b1"
     assert body["reports"][0]["attacker"] == "a"
+
+
+def test_empty_batch_does_not_post():
+    session = FakeSession()
+    uploader = HttpUploader(
+        "https://x/api/batch", "key", HmacSigner("secret"), session=session
+    )
+    uploader.upload("b1", [])
+    assert session.posts == []
+
+
+class BoomSession:
+    def post(self, url, data=None, headers=None, timeout=None):
+        raise requests.RequestException("down")
+
+
+def test_upload_error_wrapped_as_upload_error():
+    uploader = HttpUploader(
+        "https://x", "key", HmacSigner("secret"), session=BoomSession()
+    )
+    with pytest.raises(UploadError):
+        uploader.upload("b1", [_record()])
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -1822,6 +2382,7 @@ from typing import Any
 
 import requests
 
+from client.errors import UploadError
 from client.models import Record
 
 
@@ -1834,12 +2395,17 @@ class HmacSigner:
 
 
 class HttpUploader:
-    def __init__(self, url: str, upload_key: str, session: Any | None = None) -> None:
+    def __init__(
+        self, url: str, upload_key: str, signer: Any, session: Any | None = None
+    ) -> None:
         self._url = url
         self._key = upload_key
+        self._signer = signer
         self._session = session or requests.Session()
 
-    def upload(self, batch_id: str, records: list[Record], signer: Any) -> None:
+    def upload(self, batch_id: str, records: list[Record]) -> None:
+        if not records:
+            return
         payload = {
             "batch_id": batch_id,
             "reports": [r.to_dict() for r in records],
@@ -1848,16 +2414,24 @@ class HttpUploader:
         headers = {
             "Content-Type": "application/json",
             "X-Upload-Key": self._key,
-            "X-Signature": signer.sign(body),
+            "X-Signature": self._signer.sign(body),
         }
-        resp = self._session.post(self._url, data=body, headers=headers, timeout=60)
-        resp.raise_for_status()
+        try:
+            resp = self._session.post(
+                self._url, data=body, headers=headers, timeout=60
+            )
+            resp.raise_for_status()
+        except requests.RequestException as exc:
+            raise UploadError(f"上传失败: {exc}") from exc
+
+    def close(self) -> None:
+        self._session.close()
 ```
 
 - [ ] **Step 4: 运行确认通过**
 
-Run: `pytest tests/test_upload.py -v`
-Expected: PASS（2 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_upload.py -v`
+Expected: PASS（4 passed）
 
 - [ ] **Step 5: 提交**
 
@@ -1894,9 +2468,11 @@ class FakeCapture:
     def __init__(self):
         self.taps = []
         self.swipes = []
+        self.shots = 0
 
     def screenshot(self):
         from client.models import Frame
+        self.shots += 1
         return Frame(np.zeros((100, 100, 3), dtype=np.uint8), 100, 100)
 
     def tap(self, x, y):
@@ -1914,27 +2490,51 @@ class FakeEndDetector:
         return self.results.pop(0)
 
 
-def test_open_board_taps_entry():
+class RecordingSleeper:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, seconds):
+        self.calls.append(seconds)
+
+
+def test_open_board_taps_entries_in_order():
     cap = FakeCapture()
-    nav = TapNavigator(cap, {"attack": [(10, 20), (30, 40)]}, FakeEndDetector([]))
+    sleeper = RecordingSleeper()
+    nav = TapNavigator(
+        cap, {"attack": [(10, 20), (30, 40)]}, FakeEndDetector([]), sleeper=sleeper
+    )
     nav.open_board("attack")
-    assert cap.taps == [(10, 20)]
+    assert cap.taps == [(10, 20), (30, 40)]
+    assert sleeper.calls == [0.4]
 
 
 def test_advance_swipes_using_template():
     cap = FakeCapture()
-    nav = TapNavigator(cap, {}, FakeEndDetector([]))
+    sleeper = RecordingSleeper()
+    nav = TapNavigator(cap, {}, FakeEndDetector([]), sleeper=sleeper)
     nav.set_template(TEMPLATE)
     nav.advance()
     assert cap.swipes == [(50, 80, 50, 30, 200)]
+    assert sleeper.calls == [0.5]
 
 
 def test_at_end_delegates_to_detector():
     cap = FakeCapture()
-    nav = TapNavigator(cap, {}, FakeEndDetector([False, True]))
+    nav = TapNavigator(cap, {}, FakeEndDetector([False, True]), sleeper=lambda s: None)
     nav.set_template(TEMPLATE)
     assert nav.at_end() is False
     assert nav.at_end() is True
+
+
+def test_at_end_takes_fresh_screenshot_after_advance():
+    cap = FakeCapture()
+    nav = TapNavigator(cap, {}, FakeEndDetector([True]), sleeper=lambda s: None)
+    nav.set_template(TEMPLATE)
+    nav.advance()
+    assert cap.shots == 1
+    nav.at_end()
+    assert cap.shots == 2
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -1947,15 +2547,11 @@ Expected: FAIL，`ModuleNotFoundError`
 ```python
 from __future__ import annotations
 
-from typing import Protocol
+import time
+from typing import Callable
 
-from client.interfaces import CaptureSource
-from client.models import Frame
-from client.templates import BoardTemplate, EndMarker
-
-
-class EndDetector(Protocol):
-    def is_end(self, frame: Frame, marker: EndMarker) -> bool: ...
+from client.interfaces import CaptureSource, EndDetector
+from client.templates import BoardTemplate
 
 
 class TapNavigator:
@@ -1964,25 +2560,31 @@ class TapNavigator:
         capture: CaptureSource,
         entries: dict[str, list[tuple[int, int]]],
         end_detector: EndDetector,
+        settle_seconds: float = 0.5,
+        tap_settle_seconds: float = 0.4,
+        sleeper: Callable[[float], None] = time.sleep,
     ) -> None:
         self._capture = capture
         self._entries = entries
         self._end_detector = end_detector
+        self._settle_seconds = settle_seconds
+        self._tap_settle_seconds = tap_settle_seconds
+        self._sleep = sleeper
         self._template: BoardTemplate | None = None
-        self._last: Frame | None = None
 
     def set_template(self, template: BoardTemplate) -> None:
         self._template = template
 
     def open_board(self, board: str) -> None:
-        for x, y in self._entries.get(board, []):
+        for index, (x, y) in enumerate(self._entries.get(board, [])):
+            if index:
+                self._sleep(self._tap_settle_seconds)
             self._capture.tap(x, y)
 
     def advance(self) -> None:
         if self._template is None:
             raise RuntimeError("未设置模板")
         frame = self._capture.screenshot()
-        self._last = frame
         spec = self._template.scroll
         self._capture.swipe(
             int(spec.x * frame.width),
@@ -1991,19 +2593,19 @@ class TapNavigator:
             int(spec.y2 * frame.height),
             spec.duration_ms,
         )
+        self._sleep(self._settle_seconds)
 
     def at_end(self) -> bool:
         if self._template is None:
             raise RuntimeError("未设置模板")
-        frame = self._last or self._capture.screenshot()
-        self._last = None
+        frame = self._capture.screenshot()
         return self._end_detector.is_end(frame, self._template.end_marker)
 ```
 
 - [ ] **Step 4: 运行确认通过**
 
-Run: `pytest tests/test_navigator.py -v`
-Expected: PASS（3 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_navigator.py -v`
+Expected: PASS（4 passed）
 
 - [ ] **Step 5: 提交**
 
@@ -2019,7 +2621,9 @@ git commit -m "feat: 板块导航与到底检测接口"
 **Files:**
 - Create: `C:\Users\beni3\claude\shuaitu-intel\client\collector.py`
 - Create: `C:\Users\beni3\claude\shuaitu-intel\client\cli.py`
+- Modify: `C:\Users\beni3\claude\shuaitu-intel\client\review.py`
 - Test: `C:\Users\beni3\claude\shuaitu-intel\tests\test_collector.py`
+- Test: `C:\Users\beni3\claude\shuaitu-intel\tests\test_review.py`
 
 - [ ] **Step 1: 写失败测试 `tests/test_collector.py`**
 
@@ -2102,27 +2706,141 @@ class FakeQueue:
         self.items.append(r)
 
 
-def test_collect_stops_at_end_and_saves_record():
-    from tests.fakes import FakeCapture, FakeStore, FakeDictionary
+def _build(ends, scorer):
+    from tests.fakes import FakeCapture, FakeDictionary
     raw = _raw("李四")
+    queue = FakeQueue()
     collector = Collector(
         capture=FakeCapture(),
-        navigator=FakeNav([False, True]),
+        navigator=FakeNav(ends),
         cards=FakeCards([(0, 0, 100, 50)]),
         parser=type("P", (), {"parse": lambda self, f, t: raw})(),
         dictionary=FakeDictionary(),
-        scorer=FakeScorer(),
-        queue=FakeQueue(),
-        store=FakeStore(),
+        scorer=scorer,
+        queue=queue,
         template=_template(),
         threshold=0.75,
         max_cards=10,
         sleeper=lambda ms: None,
     )
-    batch_id = collector.collect("attack")
-    assert batch_id == "b1"
-    assert collector.last_records[0].defender == "李四"
-    assert collector.last_records[0].low_confidence is False
+    return collector, queue
+
+
+def test_collect_stops_at_end_and_returns_records():
+    collector, _queue = _build([False, True], FakeScorer())
+    records = collector.collect("attack")
+    assert len(records) == 2
+    assert records[0].defender == "李四"
+    assert records[0].low_confidence is False
+
+
+def test_low_confidence_records_are_enqueued():
+    class LowScorer:
+        def score(self, record):
+            return 0.1
+
+    collector, queue = _build([True], LowScorer())
+    collector.collect("attack")
+    assert len(queue.items) == 1
+
+
+def test_parser_receives_cropped_card_frame():
+    from tests.fakes import FakeCapture, FakeDictionary
+
+    class RecordingParser:
+        def __init__(self):
+            self.sizes = []
+
+        def parse(self, frame, template):
+            self.sizes.append((frame.width, frame.height))
+            return _raw("李四")
+
+    parser = RecordingParser()
+    collector = Collector(
+        capture=FakeCapture(),
+        navigator=FakeNav([True]),
+        cards=FakeCards([(10, 20, 100, 50)]),
+        parser=parser,
+        dictionary=FakeDictionary(),
+        scorer=FakeScorer(),
+        queue=FakeQueue(),
+        template=_template(),
+        threshold=0.75,
+        max_cards=10,
+        sleeper=lambda ms: None,
+    )
+    collector.collect("attack")
+    assert parser.sizes == [(100, 50)]
+
+
+def test_jitter_is_applied_in_seconds():
+    from tests.fakes import FakeCapture, FakeDictionary
+
+    calls = []
+    collector = Collector(
+        capture=FakeCapture(),
+        navigator=FakeNav([True]),
+        cards=FakeCards([(0, 0, 100, 50)]),
+        parser=type("P", (), {"parse": lambda self, f, t: _raw("李四")})(),
+        dictionary=FakeDictionary(),
+        scorer=FakeScorer(),
+        queue=FakeQueue(),
+        template=_template(),
+        threshold=0.75,
+        max_cards=10,
+        sleeper=calls.append,
+        jitter_ms=(80, 260),
+    )
+    collector.collect("attack")
+    assert len(calls) == 1
+    assert 0.08 <= calls[0] <= 0.26
+```
+
+- [ ] **Step 1b: 校对完成信号（修改 `client/review.py` 与 `tests/test_review.py`）**
+
+`MemoryReviewQueue` 增加完成事件，页面增加「完成」按钮；`/finish` 置位事件，CLI 后台运行服务并等待事件或超时。
+
+```python
+# review.py 顶部
+import threading
+
+# MemoryReviewQueue.__init__ 内
+self._finished = threading.Event()
+
+# 新增方法
+def finish(self) -> None:
+    self._finished.set()
+
+def wait_finished(self, timeout: float | None = None) -> bool:
+    return self._finished.wait(timeout)
+
+# _PAGE 末尾追加
+<form method="post" action="/finish"><button>完成校对并提交</button></form>
+
+# create_app 内新增路由
+@app.post("/finish")
+def finish():
+    queue.finish()
+    return "校对完成，可关闭页面"
+```
+
+测试（追加到 `tests/test_review.py`）：
+
+```python
+def test_finish_event_set_and_wait():
+    queue = MemoryReviewQueue()
+    assert queue.wait_finished(0) is False
+    queue.finish()
+    assert queue.wait_finished(0) is True
+
+
+def test_finish_route_sets_event():
+    from client.review import create_app
+
+    queue = MemoryReviewQueue()
+    resp = create_app(queue).test_client().post("/finish")
+    assert resp.status_code == 200
+    assert queue.wait_finished(0) is True
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -2143,12 +2861,11 @@ from client.interfaces import (
     CaptureSource,
     ConfidenceScorer,
     DictionaryRepository,
-    LocalStore,
     Navigator,
     ReviewQueue,
     TemplateParser,
 )
-from client.models import RawRecord, Record, TextResult
+from client.models import Frame, RawRecord, Record
 from client.templates import BoardTemplate
 
 _LIST_FIELDS = {
@@ -2173,12 +2890,11 @@ class Collector:
         dictionary: DictionaryRepository,
         scorer: ConfidenceScorer,
         queue: ReviewQueue,
-        store: LocalStore,
         template: BoardTemplate,
         threshold: float,
         max_cards: int,
-        sleeper: Callable[[int], None] = time.sleep,
-        jitter: tuple[int, int] = (80, 260),
+        sleeper: Callable[[float], None] = time.sleep,
+        jitter_ms: tuple[int, int] = (80, 260),
     ) -> None:
         self._capture = capture
         self._navigator = navigator
@@ -2187,54 +2903,74 @@ class Collector:
         self._dictionary = dictionary
         self._scorer = scorer
         self._queue = queue
-        self._store = store
         self._template = template
         self._threshold = threshold
         self._max_cards = max_cards
         self._sleep = sleeper
-        self._jitter = jitter
-        self.last_records: list[Record] = []
+        self._jitter_ms = jitter_ms
+
+    def _pause(self) -> None:
+        self._sleep(random.randint(*self._jitter_ms) / 1000.0)
+
+    def sync_dictionary(self, version: int | None) -> None:
+        self._dictionary.sync(version)
+
+    @staticmethod
+    def _text(raw: RawRecord, field: str) -> str:
+        result = raw.fields.get(field)
+        return result.text if result else ""
 
     def _assemble(self, raw: RawRecord) -> Record:
-        text = {}
-        for field in _TEXT_FIELDS:
-            value = raw.fields.get(field)
-            corrected = self._dictionary.correct(value.text if value else "")
-            text[field] = corrected
-        lists = {}
-        for target, sources in _LIST_FIELDS.items():
-            items = []
-            for source in sources:
-                if target == "troop_types":
-                    match = raw.icons.get(source)
-                    items.append(match.label if match else "")
-                else:
-                    value = raw.fields.get(source)
-                    items.append(self._dictionary.correct(value.text if value else ""))
-            lists[target] = items
+        text = {field: self._text(raw, field) for field in _TEXT_FIELDS}
+        lists = {
+            "generals": [
+                self._dictionary.correct_general(self._text(raw, source))
+                for source in _LIST_FIELDS["generals"]
+            ],
+            "troop_types": [
+                (raw.icons[source].label if raw.icons.get(source) else "")
+                for source in _LIST_FIELDS["troop_types"]
+            ],
+            "skills": [
+                self._dictionary.correct_skill(self._text(raw, source))
+                for source in _LIST_FIELDS["skills"]
+            ],
+        }
         return Record(board=raw.board, **text, **lists)
 
-    def collect(self, board: str) -> str:
+    def collect(self, board: str) -> list[Record]:
         self._navigator.set_template(self._template)
         self._navigator.open_board(board)
-        self._sleep(random.randint(*self._jitter))
+        self._pause()
         collected: list[Record] = []
-        self.last_records = collected
         for _ in range(self._max_cards):
             frame = self._capture.screenshot()
-            for _box in self._cards(frame.image):
-                raw = self._parser.parse(frame, self._template)
+            image_height, image_width = frame.image.shape[:2]
+            for x, y, width, height in self._cards(frame.image):
+                if len(collected) >= self._max_cards:
+                    break
+                x = max(0, x)
+                y = max(0, y)
+                width = min(width, image_width - x)
+                height = min(height, image_height - y)
+                if width <= 0 or height <= 0:
+                    continue
+                card = frame.image[y:y + height, x:x + width]
+                card_frame = Frame(image=card, width=width, height=height)
+                raw = self._parser.parse(card_frame, self._template)
                 record = self._assemble(raw)
                 record.confidence = self._scorer.score(record)
                 record.low_confidence = record.confidence < self._threshold
                 if record.low_confidence:
                     self._queue.enqueue(record)
                 collected.append(record)
+            if len(collected) >= self._max_cards:
+                break
             self._navigator.advance()
             if self._navigator.at_end():
                 break
-            self._sleep(random.randint(*self._jitter))
-        return self._store.save_batch(collected)
+            self._pause()
+        return collected
 ```
 
 - [ ] **Step 4: 写 `client/cli.py`**
@@ -2244,7 +2980,10 @@ from __future__ import annotations
 
 import argparse
 import logging
+import threading
 from pathlib import Path
+
+from werkzeug.serving import make_server
 
 from client.adb import AdbCapture
 from client.cards import detect_cards
@@ -2256,7 +2995,7 @@ from client.icons import OpenCvIconMatcher
 from client.navigator import TapNavigator
 from client.ocr import PaddleOcrEngine
 from client.parsers.attack import AttackParser
-from client.review import MemoryReviewQueue
+from client.review import MemoryReviewQueue, create_app
 from client.store import SqliteLocalStore
 from client.templates import load_template
 from client.upload import HttpUploader, HmacSigner
@@ -2282,13 +3021,21 @@ def build_collector(config: Config, board: str) -> tuple[Collector, MemoryReview
         dictionary=HttpDictionary(config.knowledge_url),
         scorer=FieldConfidenceScorer(),
         queue=queue,
-        store=SqliteLocalStore(config.store_path),
         template=template,
         threshold=config.confidence_threshold,
         max_cards=config.max_cards_per_board,
-        jitter=config.jitter_ms,
+        jitter_ms=config.jitter_ms,
     )
     return collector, queue
+
+
+def serve_review(queue: MemoryReviewQueue, port: int, timeout: float) -> None:
+    server = make_server("127.0.0.1", port, create_app(queue))
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    queue.wait_finished(timeout)
+    server.shutdown()
+    worker.join()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2299,32 +3046,49 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     config = Config.load(args.config)
     collector, queue = build_collector(config, args.board)
-    collector._dictionary.sync(None)
-    batch_id = collector.collect(args.board)
-    logger.info("采集完成，批次 %s，%d 条", batch_id, len(collector.last_records))
+    collector.sync_dictionary(None)
+    collected = collector.collect(args.board)
+    logger.info("采集完成，%d 条，待校对 %d 条", len(collected), len(queue.pending()))
 
-    from client.review import create_app
-
-    create_app(queue).run(port=config.review_port)
-    if collector.last_records:
-        signer = HmacSigner(config.hmac_secret)
-        uploader = HttpUploader(config.upload_url, config.upload_key)
-        uploader.upload(batch_id, collector.last_records, signer)
-        logger.info("已上传批次 %s", batch_id)
+    try:
+        serve_review(queue, config.review_port, config.review_timeout_seconds)
+    except KeyboardInterrupt:
+        logger.warning("校对被中断，保存当前已采集数据")
+    final = queue.merge(collected)
+    store = SqliteLocalStore(config.store_path)
+    try:
+        batch_id = store.save_batch(final)
+        logger.info("已入库批次 %s，%d 条", batch_id, len(final))
+        if final:
+            signer = HmacSigner(config.hmac_secret)
+            uploader = HttpUploader(config.upload_url, config.upload_key, signer)
+            try:
+                uploader.upload(batch_id, final)
+                store.mark_uploaded(batch_id)
+                logger.info("已上传批次 %s", batch_id)
+            finally:
+                uploader.close()
+    finally:
+        store.close()
     return 0
 ```
 
 - [ ] **Step 5: 运行确认通过**
 
-Run: `pytest tests/test_collector.py -v`
-Expected: PASS（1 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_collector.py tests/test_review.py -v`
+Expected: PASS（4 + 7 passed）
 
 - [ ] **Step 6: 提交**
 
 ```bash
-git add client/collector.py client/cli.py tests/test_collector.py
+git add client/collector.py client/cli.py client/review.py tests/test_collector.py tests/test_review.py
 git commit -m "feat: 采集流水线编排与命令行入口"
 ```
+
+**已知限制（集成阶段处理）：**
+- 坐标系混用：`fields`/`icon_regions` 按“卡片裁剪图”归一化；`end_marker.region`/`scroll` 按整屏归一化，模板注释需写明。
+- 采集结果不去重：同屏多框或跨页重复由 `store` 批内签名兜底（首条胜出），校对页仍可能显示重复。
+- `NullEndDetector` 恒 `False`，需真实「到底」图标模板与片段后接入，否则会滚满 `max_cards`。
 
 ---
 
@@ -2355,15 +3119,21 @@ pip install -e ".[dev]"
 复制 `config/app.example.yaml` 为 `config/app.yaml`，填入上传地址、密钥、HMAC 密钥。
 
 ## 校准模板
-用真实截图调整 `config/boards/attack.json` 的归一化区域，直至裁切正确。
+用真实截图调整 `config/boards/attack.json` 的归一化区域，直至裁切正确：
+- `fields` / `icon_regions` 相对**单张卡片裁剪图**归一化；
+- `end_marker.region` / `scroll` 相对**整屏截图**归一化（占位值，联调时补真实坐标）。
 
 ## 运行
 ```powershell
 shuaitu-collect --config config/app.yaml --board attack
 ```
 
-先整批采集并进入本地校对页（默认 http://127.0.0.1:8765），校对完关闭后自动批量上传。
-```
+整批采集后进入本地校对页（默认 http://127.0.0.1:8765，仅本机）：修改/删除低置信条目，点「完成校对并提交」（或等待 `review_timeout_seconds` 超时）后自动写入 SQLite 并批量上传。
+
+## 已知限制
+- 到底检测当前为占位（恒不结束），会滚满 `max_cards_per_board`，需接入真实「到底」图标模板。
+- 兵种图标候选模板需在联调时注入，否则兵种标签为空。
+- 采集结果不去重；跨批次由服务端按签名去重。
 
 - [ ] **Step 2: 校验示例配置字段齐全**
 
@@ -2388,3 +3158,9 @@ git commit -m "docs: 客户端使用说明与示例配置"
 - `config/boards/attack.json` 的区域坐标是初值，需按真实截图校准。
 - `TapNavigator` 的进入点击坐标（`entries`）在 `cli.build_collector` 目前传空字典，联调时补真实坐标。
 - `NullEndDetector` 目前恒返回 False，到底检测将在集成阶段用图标匹配实现。
+- 兵种图标候选模板（`BaseParser(icon_candidates=...)`）需在集成阶段从知识库/图标资源目录加载后注入；当前默认空，故生产环境图标标签为空，属已知待接线项。
+- `Collector` 只能对武将名用 `correct_general`、对战法用 `correct_skill`；玩家名/同盟/坐标等自由文本**不得**做模糊纠正，避免把不同短名误纠。短名（≤2 字）模糊匹配本质上存在歧义，属已知限制，靠人工校对兜底。
+- `FieldConfidenceScorer` 实际是“完整度”而非 OCR 置信度（仅按字段是否填满计分）。集成阶段应把 OCR/图标置信度一并纳入低置信度判定（例如低于 OCR 分数阈值即入校对），当前命名沿用计划。
+- 本地存储按批内签名去重；跨批次的相同战报会各成一批，最终由服务端按玩家+阵容签名去重（设计文档 §4.3）。本地库无 schema 迁移机制，改动 `Record` 字段需处理旧数据。
+- 本地校对页仅绑定 127.0.0.1、单线程（`threaded=False`），无 CSRF/鉴权；仅作单机自用，不暴露到局域网。
+- 上传端暂无重试/退避，且以 HTTP 状态码判断成功；服务端须约定「200 但 ok=false」的错误体，并让客户端按体重试。HMAC 目前只签 body（无时间戳/nonce），仅依赖 HTTPS，重放防护留待后续。
