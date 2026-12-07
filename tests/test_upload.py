@@ -49,10 +49,21 @@ def test_upload_posts_batch_with_signature():
     url, data, headers = session.posts[0]
     assert url == "https://x/api/batch"
     assert headers["X-Upload-Key"] == "key"
-    assert "X-Signature" in headers
+    assert headers["X-Signature"] == hmac.new(
+        b"secret", data, hashlib.sha256
+    ).hexdigest()
     body = json.loads(data)
     assert body["batch_id"] == "b1"
     assert body["reports"][0]["attacker"] == "a"
+
+
+def test_empty_batch_does_not_post():
+    session = FakeSession()
+    uploader = HttpUploader(
+        "https://x/api/batch", "key", HmacSigner("secret"), session=session
+    )
+    uploader.upload("b1", [])
+    assert session.posts == []
 
 
 class BoomSession:

@@ -29,6 +29,8 @@ class HttpUploader:
         self._session = session or requests.Session()
 
     def upload(self, batch_id: str, records: list[Record]) -> None:
+        if not records:
+            return
         payload = {
             "batch_id": batch_id,
             "reports": [r.to_dict() for r in records],
@@ -46,3 +48,6 @@ class HttpUploader:
             resp.raise_for_status()
         except requests.RequestException as exc:
             raise UploadError(f"上传失败: {exc}") from exc
+
+    def close(self) -> None:
+        self._session.close()
