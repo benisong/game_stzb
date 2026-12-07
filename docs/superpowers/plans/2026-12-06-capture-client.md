@@ -2740,6 +2740,35 @@ def test_low_confidence_records_are_enqueued():
     collector, queue = _build([True], LowScorer())
     collector.collect("attack")
     assert len(queue.items) == 1
+
+
+def test_parser_receives_cropped_card_frame():
+    from tests.fakes import FakeCapture, FakeDictionary
+
+    class RecordingParser:
+        def __init__(self):
+            self.sizes = []
+
+        def parse(self, frame, template):
+            self.sizes.append((frame.width, frame.height))
+            return _raw("李四")
+
+    parser = RecordingParser()
+    collector = Collector(
+        capture=FakeCapture(),
+        navigator=FakeNav([True]),
+        cards=FakeCards([(10, 20, 100, 50)]),
+        parser=parser,
+        dictionary=FakeDictionary(),
+        scorer=FakeScorer(),
+        queue=FakeQueue(),
+        template=_template(),
+        threshold=0.75,
+        max_cards=10,
+        sleeper=lambda ms: None,
+    )
+    collector.collect("attack")
+    assert parser.sizes == [(100, 50)]
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -2764,7 +2793,7 @@ from client.interfaces import (
     ReviewQueue,
     TemplateParser,
 )
-from client.models import RawRecord, Record, TextResult
+from client.models import Frame, RawRecord, Record
 from client.templates import BoardTemplate
 
 _LIST_FIELDS = {
@@ -2807,7 +2836,9 @@ class Collector:
         self._max_cards = max_cards
         self._sleep = sleeper
         self._jitter = jitter
-        self.last_records: list[Record] = []
+
+    def sync_dictionary(self, version: int | None) -> None:
+        self._dictionary.sync(version)
 
     @staticmethod
     def _text(raw: RawRecord, field: str) -> str:
@@ -2839,8 +2870,10 @@ class Collector:
         collected: list[Record] = []
         for _ in range(self._max_cards):
             frame = self._capture.screenshot()
-            for _box in self._cards(frame.image):
-                raw = self._parser.parse(frame, self._template)
+            for x, y, width, height in self._cards(frame.image):
+                card = frame.image[y:y + height, x:x + width]
+                card_frame = Frame(image=card, width=width, height=height)
+                raw = self._parser.parse(card_frame, self._template)
                 record = self._assemble(raw)
                 record.confidence = self._scorer.score(record)
                 record.low_confidence = record.confidence < self._threshold
@@ -2915,7 +2948,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     config = Config.load(args.config)
     collector, queue = build_collector(config, args.board)
-    collector._dictionary.sync(None)
+    collector.sync_dictionary(None)
     collected = collector.collect(args.board)
     logger.info("采集完成，%d 条，待校对 %d 条", len(collected), len(queue.pending()))
 
@@ -2941,7 +2974,7 @@ def main(argv: list[str] | None = None) -> int:
 - [ ] **Step 5: 运行确认通过**
 
 Run: `.venv\Scripts\python.exe -m pytest tests/test_collector.py -v`
-Expected: PASS（2 passed）
+Expected: PASS（3 passed）
 
 - [ ] **Step 6: 提交**
 
