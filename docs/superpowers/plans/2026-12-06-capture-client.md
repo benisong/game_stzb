@@ -2621,7 +2621,9 @@ git commit -m "feat: 板块导航与到底检测接口"
 **Files:**
 - Create: `C:\Users\beni3\claude\shuaitu-intel\client\collector.py`
 - Create: `C:\Users\beni3\claude\shuaitu-intel\client\cli.py`
+- Modify: `C:\Users\beni3\claude\shuaitu-intel\client\review.py`
 - Test: `C:\Users\beni3\claude\shuaitu-intel\tests\test_collector.py`
+- Test: `C:\Users\beni3\claude\shuaitu-intel\tests\test_review.py`
 
 - [ ] **Step 1: 写失败测试 `tests/test_collector.py`**
 
@@ -2769,6 +2771,76 @@ def test_parser_receives_cropped_card_frame():
     )
     collector.collect("attack")
     assert parser.sizes == [(100, 50)]
+
+
+def test_jitter_is_applied_in_seconds():
+    from tests.fakes import FakeCapture, FakeDictionary
+
+    calls = []
+    collector = Collector(
+        capture=FakeCapture(),
+        navigator=FakeNav([True]),
+        cards=FakeCards([(0, 0, 100, 50)]),
+        parser=type("P", (), {"parse": lambda self, f, t: _raw("李四")})(),
+        dictionary=FakeDictionary(),
+        scorer=FakeScorer(),
+        queue=FakeQueue(),
+        template=_template(),
+        threshold=0.75,
+        max_cards=10,
+        sleeper=calls.append,
+        jitter_ms=(80, 260),
+    )
+    collector.collect("attack")
+    assert len(calls) == 1
+    assert 0.08 <= calls[0] <= 0.26
+```
+
+- [ ] **Step 1b: 校对完成信号（修改 `client/review.py` 与 `tests/test_review.py`）**
+
+`MemoryReviewQueue` 增加完成事件，页面增加「完成」按钮；`/finish` 置位事件，CLI 后台运行服务并等待事件或超时。
+
+```python
+# review.py 顶部
+import threading
+
+# MemoryReviewQueue.__init__ 内
+self._finished = threading.Event()
+
+# 新增方法
+def finish(self) -> None:
+    self._finished.set()
+
+def wait_finished(self, timeout: float | None = None) -> bool:
+    return self._finished.wait(timeout)
+
+# _PAGE 末尾追加
+<form method="post" action="/finish"><button>完成校对并提交</button></form>
+
+# create_app 内新增路由
+@app.post("/finish")
+def finish():
+    queue.finish()
+    return "校对完成，可关闭页面"
+```
+
+测试（追加到 `tests/test_review.py`）：
+
+```python
+def test_finish_event_set_and_wait():
+    queue = MemoryReviewQueue()
+    assert queue.wait_finished(0) is False
+    queue.finish()
+    assert queue.wait_finished(0) is True
+
+
+def test_finish_route_sets_event():
+    from client.review import create_app
+
+    queue = MemoryReviewQueue()
+    resp = create_app(queue).test_client().post("/finish")
+    assert resp.status_code == 200
+    assert queue.wait_finished(0) is True
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -2821,8 +2893,8 @@ class Collector:
         template: BoardTemplate,
         threshold: float,
         max_cards: int,
-        sleeper: Callable[[int], None] = time.sleep,
-        jitter: tuple[int, int] = (80, 260),
+        sleeper: Callable[[float], None] = time.sleep,
+        jitter_ms: tuple[int, int] = (80, 260),
     ) -> None:
         self._capture = capture
         self._navigator = navigator
@@ -2835,7 +2907,10 @@ class Collector:
         self._threshold = threshold
         self._max_cards = max_cards
         self._sleep = sleeper
-        self._jitter = jitter
+        self._jitter_ms = jitter_ms
+
+    def _pause(self) -> None:
+        self._sleep(random.randint(*self._jitter_ms) / 1000.0)
 
     def sync_dictionary(self, version: int | None) -> None:
         self._dictionary.sync(version)
@@ -2866,11 +2941,20 @@ class Collector:
     def collect(self, board: str) -> list[Record]:
         self._navigator.set_template(self._template)
         self._navigator.open_board(board)
-        self._sleep(random.randint(*self._jitter))
+        self._pause()
         collected: list[Record] = []
         for _ in range(self._max_cards):
             frame = self._capture.screenshot()
+            image_height, image_width = frame.image.shape[:2]
             for x, y, width, height in self._cards(frame.image):
+                if len(collected) >= self._max_cards:
+                    break
+                x = max(0, x)
+                y = max(0, y)
+                width = min(width, image_width - x)
+                height = min(height, image_height - y)
+                if width <= 0 or height <= 0:
+                    continue
                 card = frame.image[y:y + height, x:x + width]
                 card_frame = Frame(image=card, width=width, height=height)
                 raw = self._parser.parse(card_frame, self._template)
@@ -2880,10 +2964,12 @@ class Collector:
                 if record.low_confidence:
                     self._queue.enqueue(record)
                 collected.append(record)
+            if len(collected) >= self._max_cards:
+                break
             self._navigator.advance()
             if self._navigator.at_end():
                 break
-            self._sleep(random.randint(*self._jitter))
+            self._pause()
         return collected
 ```
 
@@ -2894,7 +2980,10 @@ from __future__ import annotations
 
 import argparse
 import logging
+import threading
 from pathlib import Path
+
+from werkzeug.serving import make_server
 
 from client.adb import AdbCapture
 from client.cards import detect_cards
@@ -2906,7 +2995,7 @@ from client.icons import OpenCvIconMatcher
 from client.navigator import TapNavigator
 from client.ocr import PaddleOcrEngine
 from client.parsers.attack import AttackParser
-from client.review import MemoryReviewQueue
+from client.review import MemoryReviewQueue, create_app
 from client.store import SqliteLocalStore
 from client.templates import load_template
 from client.upload import HttpUploader, HmacSigner
@@ -2935,9 +3024,18 @@ def build_collector(config: Config, board: str) -> tuple[Collector, MemoryReview
         template=template,
         threshold=config.confidence_threshold,
         max_cards=config.max_cards_per_board,
-        jitter=config.jitter_ms,
+        jitter_ms=config.jitter_ms,
     )
     return collector, queue
+
+
+def serve_review(queue: MemoryReviewQueue, port: int, timeout: float) -> None:
+    server = make_server("127.0.0.1", port, create_app(queue))
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    queue.wait_finished(timeout)
+    server.shutdown()
+    worker.join()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2952,9 +3050,10 @@ def main(argv: list[str] | None = None) -> int:
     collected = collector.collect(args.board)
     logger.info("采集完成，%d 条，待校对 %d 条", len(collected), len(queue.pending()))
 
-    from client.review import create_app
-
-    create_app(queue).run(port=config.review_port, threaded=False)
+    try:
+        serve_review(queue, config.review_port, config.review_timeout_seconds)
+    except KeyboardInterrupt:
+        logger.warning("校对被中断，保存当前已采集数据")
     final = queue.merge(collected)
     store = SqliteLocalStore(config.store_path)
     try:
@@ -2963,9 +3062,12 @@ def main(argv: list[str] | None = None) -> int:
         if final:
             signer = HmacSigner(config.hmac_secret)
             uploader = HttpUploader(config.upload_url, config.upload_key, signer)
-            uploader.upload(batch_id, final)
-            store.mark_uploaded(batch_id)
-            logger.info("已上传批次 %s", batch_id)
+            try:
+                uploader.upload(batch_id, final)
+                store.mark_uploaded(batch_id)
+                logger.info("已上传批次 %s", batch_id)
+            finally:
+                uploader.close()
     finally:
         store.close()
     return 0
@@ -2973,15 +3075,20 @@ def main(argv: list[str] | None = None) -> int:
 
 - [ ] **Step 5: 运行确认通过**
 
-Run: `.venv\Scripts\python.exe -m pytest tests/test_collector.py -v`
-Expected: PASS（3 passed）
+Run: `.venv\Scripts\python.exe -m pytest tests/test_collector.py tests/test_review.py -v`
+Expected: PASS（4 + 7 passed）
 
 - [ ] **Step 6: 提交**
 
 ```bash
-git add client/collector.py client/cli.py tests/test_collector.py
+git add client/collector.py client/cli.py client/review.py tests/test_collector.py tests/test_review.py
 git commit -m "feat: 采集流水线编排与命令行入口"
 ```
+
+**已知限制（集成阶段处理）：**
+- 坐标系混用：`fields`/`icon_regions` 按“卡片裁剪图”归一化；`end_marker.region`/`scroll` 按整屏归一化，模板注释需写明。
+- 采集结果不去重：同屏多框或跨页重复由 `store` 批内签名兜底（首条胜出），校对页仍可能显示重复。
+- `NullEndDetector` 恒 `False`，需真实「到底」图标模板与片段后接入，否则会滚满 `max_cards`。
 
 ---
 
