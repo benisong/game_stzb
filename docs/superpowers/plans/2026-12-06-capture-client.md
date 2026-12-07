@@ -3119,15 +3119,21 @@ pip install -e ".[dev]"
 复制 `config/app.example.yaml` 为 `config/app.yaml`，填入上传地址、密钥、HMAC 密钥。
 
 ## 校准模板
-用真实截图调整 `config/boards/attack.json` 的归一化区域，直至裁切正确。
+用真实截图调整 `config/boards/attack.json` 的归一化区域，直至裁切正确：
+- `fields` / `icon_regions` 相对**单张卡片裁剪图**归一化；
+- `end_marker.region` / `scroll` 相对**整屏截图**归一化（占位值，联调时补真实坐标）。
 
 ## 运行
 ```powershell
 shuaitu-collect --config config/app.yaml --board attack
 ```
 
-先整批采集并进入本地校对页（默认 http://127.0.0.1:8765），校对完关闭后自动批量上传。
-```
+整批采集后进入本地校对页（默认 http://127.0.0.1:8765，仅本机）：修改/删除低置信条目，点「完成校对并提交」（或等待 `review_timeout_seconds` 超时）后自动写入 SQLite 并批量上传。
+
+## 已知限制
+- 到底检测当前为占位（恒不结束），会滚满 `max_cards_per_board`，需接入真实「到底」图标模板。
+- 兵种图标候选模板需在联调时注入，否则兵种标签为空。
+- 采集结果不去重；跨批次由服务端按签名去重。
 
 - [ ] **Step 2: 校验示例配置字段齐全**
 
