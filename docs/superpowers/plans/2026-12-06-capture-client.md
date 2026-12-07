@@ -294,7 +294,7 @@ from client.models import (
 )
 
 if TYPE_CHECKING:
-    from client.templates import BoardTemplate
+    from client.templates import BoardTemplate, EndMarker
 
 
 class CaptureSource(Protocol):
@@ -304,9 +304,14 @@ class CaptureSource(Protocol):
 
 
 class Navigator(Protocol):
+    def set_template(self, template: "BoardTemplate") -> None: ...
     def open_board(self, board: str) -> None: ...
     def advance(self) -> None: ...
     def at_end(self) -> bool: ...
+
+
+class EndDetector(Protocol):
+    def is_end(self, frame: Frame, marker: "EndMarker") -> bool: ...
 
 
 class TemplateParser(Protocol):
@@ -2485,24 +2490,38 @@ class FakeEndDetector:
         return self.results.pop(0)
 
 
+class RecordingSleeper:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, seconds):
+        self.calls.append(seconds)
+
+
 def test_open_board_taps_entries_in_order():
     cap = FakeCapture()
-    nav = TapNavigator(cap, {"attack": [(10, 20), (30, 40)]}, FakeEndDetector([]))
+    sleeper = RecordingSleeper()
+    nav = TapNavigator(
+        cap, {"attack": [(10, 20), (30, 40)]}, FakeEndDetector([]), sleeper=sleeper
+    )
     nav.open_board("attack")
     assert cap.taps == [(10, 20), (30, 40)]
+    assert sleeper.calls == [0.4]
 
 
 def test_advance_swipes_using_template():
     cap = FakeCapture()
-    nav = TapNavigator(cap, {}, FakeEndDetector([]))
+    sleeper = RecordingSleeper()
+    nav = TapNavigator(cap, {}, FakeEndDetector([]), sleeper=sleeper)
     nav.set_template(TEMPLATE)
     nav.advance()
     assert cap.swipes == [(50, 80, 50, 30, 200)]
+    assert sleeper.calls == [0.5]
 
 
 def test_at_end_delegates_to_detector():
     cap = FakeCapture()
-    nav = TapNavigator(cap, {}, FakeEndDetector([False, True]))
+    nav = TapNavigator(cap, {}, FakeEndDetector([False, True]), sleeper=lambda s: None)
     nav.set_template(TEMPLATE)
     assert nav.at_end() is False
     assert nav.at_end() is True
@@ -2510,7 +2529,7 @@ def test_at_end_delegates_to_detector():
 
 def test_at_end_takes_fresh_screenshot_after_advance():
     cap = FakeCapture()
-    nav = TapNavigator(cap, {}, FakeEndDetector([True]))
+    nav = TapNavigator(cap, {}, FakeEndDetector([True]), sleeper=lambda s: None)
     nav.set_template(TEMPLATE)
     nav.advance()
     assert cap.shots == 1
@@ -2528,15 +2547,11 @@ Expected: FAIL，`ModuleNotFoundError`
 ```python
 from __future__ import annotations
 
-from typing import Protocol
+import time
+from typing import Callable
 
-from client.interfaces import CaptureSource
-from client.models import Frame
-from client.templates import BoardTemplate, EndMarker
-
-
-class EndDetector(Protocol):
-    def is_end(self, frame: Frame, marker: EndMarker) -> bool: ...
+from client.interfaces import CaptureSource, EndDetector
+from client.templates import BoardTemplate
 
 
 class TapNavigator:
@@ -2545,17 +2560,25 @@ class TapNavigator:
         capture: CaptureSource,
         entries: dict[str, list[tuple[int, int]]],
         end_detector: EndDetector,
+        settle_seconds: float = 0.5,
+        tap_settle_seconds: float = 0.4,
+        sleeper: Callable[[float], None] = time.sleep,
     ) -> None:
         self._capture = capture
         self._entries = entries
         self._end_detector = end_detector
+        self._settle_seconds = settle_seconds
+        self._tap_settle_seconds = tap_settle_seconds
+        self._sleep = sleeper
         self._template: BoardTemplate | None = None
 
     def set_template(self, template: BoardTemplate) -> None:
         self._template = template
 
     def open_board(self, board: str) -> None:
-        for x, y in self._entries.get(board, []):
+        for index, (x, y) in enumerate(self._entries.get(board, [])):
+            if index:
+                self._sleep(self._tap_settle_seconds)
             self._capture.tap(x, y)
 
     def advance(self) -> None:
@@ -2570,6 +2593,7 @@ class TapNavigator:
             int(spec.y2 * frame.height),
             spec.duration_ms,
         )
+        self._sleep(self._settle_seconds)
 
     def at_end(self) -> bool:
         if self._template is None:
