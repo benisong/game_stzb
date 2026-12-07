@@ -2330,10 +2330,21 @@ def test_upload_posts_batch_with_signature():
     url, data, headers = session.posts[0]
     assert url == "https://x/api/batch"
     assert headers["X-Upload-Key"] == "key"
-    assert "X-Signature" in headers
+    assert headers["X-Signature"] == hmac.new(
+        b"secret", data, hashlib.sha256
+    ).hexdigest()
     body = json.loads(data)
     assert body["batch_id"] == "b1"
     assert body["reports"][0]["attacker"] == "a"
+
+
+def test_empty_batch_does_not_post():
+    session = FakeSession()
+    uploader = HttpUploader(
+        "https://x/api/batch", "key", HmacSigner("secret"), session=session
+    )
+    uploader.upload("b1", [])
+    assert session.posts == []
 
 
 class BoomSession:
@@ -2388,6 +2399,8 @@ class HttpUploader:
         self._session = session or requests.Session()
 
     def upload(self, batch_id: str, records: list[Record]) -> None:
+        if not records:
+            return
         payload = {
             "batch_id": batch_id,
             "reports": [r.to_dict() for r in records],
@@ -2405,12 +2418,15 @@ class HttpUploader:
             resp.raise_for_status()
         except requests.RequestException as exc:
             raise UploadError(f"上传失败: {exc}") from exc
+
+    def close(self) -> None:
+        self._session.close()
 ```
 
 - [ ] **Step 4: 运行确认通过**
 
 Run: `.venv\Scripts\python.exe -m pytest tests/test_upload.py -v`
-Expected: PASS（3 passed）
+Expected: PASS（4 passed）
 
 - [ ] **Step 5: 提交**
 
@@ -2968,3 +2984,4 @@ git commit -m "docs: 客户端使用说明与示例配置"
 - `FieldConfidenceScorer` 实际是“完整度”而非 OCR 置信度（仅按字段是否填满计分）。集成阶段应把 OCR/图标置信度一并纳入低置信度判定（例如低于 OCR 分数阈值即入校对），当前命名沿用计划。
 - 本地存储按批内签名去重；跨批次的相同战报会各成一批，最终由服务端按玩家+阵容签名去重（设计文档 §4.3）。本地库无 schema 迁移机制，改动 `Record` 字段需处理旧数据。
 - 本地校对页仅绑定 127.0.0.1、单线程（`threaded=False`），无 CSRF/鉴权；仅作单机自用，不暴露到局域网。
+- 上传端暂无重试/退避，且以 HTTP 状态码判断成功；服务端须约定「200 但 ok=false」的错误体，并让客户端按体重试。HMAC 目前只签 body（无时间戳/nonce），仅依赖 HTTPS，重放防护留待后续。
